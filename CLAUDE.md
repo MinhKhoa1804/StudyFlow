@@ -97,6 +97,10 @@ StudyFlow-MVP/
 - Tạo file cài đặt `.exe`: `npm.cmd run dist` (hoặc bấm đúp `Tao-File-Cai-Dat.bat`). Muốn ra phiên bản mới thì tăng `"version"` trong `package.json` trước khi build. Bộ cài chưa ký số nên Windows SmartScreen sẽ cảnh báo lần đầu (bấm "More info" → "Run anyway").
 - Chạy thử bản đã đóng gói mà không cài: `D:\StudyFlow\BoCaiDat\win-unpacked\StudyFlow.exe` (nhớ đặt `STUDYFLOW_USER_DATA` khi kiểm thử)
 
+## Lưu code lên GitHub
+- Kho riêng tư: `https://github.com/MinhKhoa1804/StudyFlow` (nhánh `main`). Git & GitHub CLI cài ở `D:\Tools\Git` và `D:\Tools\GitHubCLI` (đã đăng nhập; commit dùng email noreply của GitHub).
+- Đẩy bản mới: `git add -A` → `git commit -m "..."` → `git push`. `.gitignore` đã chặn `node_modules`, bản build, `public/pdfjs`, `.env*`, `*.db`.
+
 ## Chạy thử không đụng dữ liệu thật (dành cho kiểm thử)
 - `STUDYFLOW_USER_DATA=<thư mục>`: dùng thư mục dữ liệu riêng thay cho `D:\StudyFlow\Data` (dữ liệu thật — KHÔNG dùng khi kiểm thử).
 - `STUDYFLOW_GEMINI_BASE=<url>`: trỏ Trợ lý AI tới máy chủ Gemini giả lập (mặc định là Google).
