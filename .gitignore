@@ -1,0 +1,19 @@
+# Thư viện tải về (npm install sẽ tải lại)
+node_modules/
+
+# Bản build (tự sinh lại khi chạy npm run build / dist)
+dist/
+dist-electron/
+release/
+public/pdfjs/
+
+# Khóa bí mật & dữ liệu cá nhân — KHÔNG bao giờ đẩy lên
+.env
+.env.*
+*.db
+
+# Rác hệ thống / log
+*.log
+Thumbs.db
+.DS_Store
+.claude/settings.local.json

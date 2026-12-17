@@ -1,0 +1,82 @@
+{
+  "name": "studyflow-mvp",
+  "version": "0.3.0",
+  "description": "StudyFlow - KhÃ´ng gian há»c táº­p gá»n nháº¹ cho sinh viÃªn",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "copy:pdfjs": "node scripts/copy-pdfjs-assets.mjs",
+    "predev": "npm run copy:pdfjs",
+    "prebuild": "npm run copy:pdfjs",
+    "dev": "npm run build:electron && concurrently -k -n VITE,ELECTRON \"vite\" \"wait-on http://localhost:5173 && electron . --dev\"",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "tsc --noEmit && npm run build:electron && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "dist": "npm run build && electron-builder --win nsis --x64"
+  },
+  "dependencies": {
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
+    "sql.js": "^1.17.0"
+  },
+  "build": {
+    "appId": "com.studyflow.app",
+    "productName": "StudyFlow",
+    "copyright": "StudyFlow",
+    "directories": {
+      "output": "D:/StudyFlow/BoCaiDat"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json",
+      "!**/*.map",
+      "!node_modules/pdfjs-dist/web/**",
+      "!node_modules/pdfjs-dist/types/**",
+      "!node_modules/pdfjs-dist/build/**",
+      "!node_modules/pdfjs-dist/image_decoders/**",
+      "!node_modules/sql.js/dist/!(sql-wasm.js|sql-wasm.wasm)",
+      "!node_modules/@napi-rs/**"
+    ],
+    "electronLanguages": [
+      "vi",
+      "en-US"
+    ],
+    "asarUnpack": [
+      "node_modules/pdfjs-dist/**/*",
+      "node_modules/sql.js/**/*"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "public/studyflow-icon.png"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "runAfterFinish": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "StudyFlow",
+      "uninstallDisplayName": "StudyFlow",
+      "deleteAppDataOnUninstall": false,
+      "include": "build/installer.nsh",
+      "artifactName": "StudyFlow-Setup-${version}.exe"
+    }
+  },
+  "devDependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@types/sql.js": "^1.16.1",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "electron": "^35.2.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "wait-on": "^8.0.3"
+  }
+}
