@@ -13,7 +13,8 @@
   - Dữ liệu (DB, tài liệu tải lên, key, bộ nhớ đệm Chromium, log, crash dump): `D:\StudyFlow\Data` — `resolveDataDir()` trong `main.ts` (thứ tự: `STUDYFLOW_USER_DATA` → `D:\StudyFlow\Data` nếu có ổ D → `%APPDATA%\studyflow-mvp`). Dữ liệu cũ ở `%APPDATA%\studyflow-mvp` đã được chuyển sang đây (16/12/2026).
   - App đã cài: `D:\StudyFlow\App` (macro `customInit` trong `build/installer.nsh`; bộ cài tự gỡ bản cũ ở ổ C).
   - Bộ cài tạo ra: `D:\StudyFlow\BoCaiDat` (`directories.output`); bộ nhớ đệm & file tạm khi build: `D:\StudyFlow\Cache` (đặt trong `Tao-File-Cai-Dat.bat`).
-  - Các thư mục StudyFlow phiên bản cũ hơn (trước MVP) được dời vào `D:\StudyFlow\BanCu`.
+  - Bản sao lưu DB thủ công: `D:\StudyFlow\SaoLuu`. File tài liệu không còn trong danh sách app nhưng giữ lại: `D:\StudyFlow\KhoiPhuc`.
+  - **Lưu ý khi dời thư mục dữ liệu:** `documents.file_path` lưu đường dẫn TUYỆT ĐỐI → phải cập nhật cột này theo, rồi mở thử từng tài liệu (lần dời 16/12 quên bước này nên tài liệu cũ không mở được; đã sửa 29/12/2026).
   - Riêng mã nguồn dự án (thư mục này, kể cả `node_modules`) vẫn ở ổ C.
 - **Đóng gói:** `electron-builder` → bộ cài NSIS một-cú-nhấp `D:\StudyFlow\BoCaiDat\StudyFlow-Setup-<version>.exe` (cài cho tài khoản hiện tại, không cần quyền Admin, tạo lối tắt Desktop + Start Menu, gỡ cài đặt KHÔNG xóa dữ liệu, không giữ bản sao bộ cài trong `%LOCALAPPDATA%` — macro `customInstall`). Cấu hình ở mục `"build"` trong `package.json`:
   - `pdfjs-dist` và `sql.js` được để ngoài gói nén (`asarUnpack`) vì nạp bằng đường dẫn file → luôn lấy đường dẫn qua `getNodeModulePath()` trong `documents.ts` (tự đổi `app.asar` → `app.asar.unpacked`).
@@ -98,8 +99,11 @@ StudyFlow-MVP/
 - Chạy thử bản đã đóng gói mà không cài: `D:\StudyFlow\BoCaiDat\win-unpacked\StudyFlow.exe` (nhớ đặt `STUDYFLOW_USER_DATA` khi kiểm thử)
 
 ## Lưu code lên GitHub
-- Kho riêng tư: `https://github.com/MinhKhoa1804/StudyFlow` (nhánh `main`). Git & GitHub CLI cài ở `D:\Tools\Git` và `D:\Tools\GitHubCLI` (đã đăng nhập; commit dùng email noreply của GitHub).
+- Kho công khai (từ 30/12/2026, để nộp bài): `https://github.com/MinhKhoa1804/StudyFlow` (nhánh `main`). Git & GitHub CLI cài ở `D:\Tools\Git` và `D:\Tools\GitHubCLI` (đã đăng nhập; commit dùng email noreply của GitHub).
 - Đẩy bản mới: `git add -A` → `git commit -m "..."` → `git push`. `.gitignore` đã chặn `node_modules`, bản build, `public/pdfjs`, `.env*`, `*.db`.
+
+- Máy mới tải code về: `Mo-StudyFlow.bat` → `npm run dev` → `predev` gọi `scripts/ensure-electron.mjs` để tự tải + giải nén Electron (npm mới có thể chặn script cài đặt, và `extract-zip` của Electron dừng giữa chừng trên Node.js 26).
+- Bản nộp bài cho giảng viên: `D:\StudyFlow\NopBai\StudyFlow` (tài liệu hướng dẫn Word + link kho).
 
 ## Chạy thử không đụng dữ liệu thật (dành cho kiểm thử)
 - `STUDYFLOW_USER_DATA=<thư mục>`: dùng thư mục dữ liệu riêng thay cho `D:\StudyFlow\Data` (dữ liệu thật — KHÔNG dùng khi kiểm thử).

@@ -5,7 +5,7 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "copy:pdfjs": "node scripts/copy-pdfjs-assets.mjs",
-    "predev": "npm run copy:pdfjs",
+    "predev": "node scripts/ensure-electron.mjs && npm run copy:pdfjs",
     "prebuild": "npm run copy:pdfjs",
     "dev": "npm run build:electron && concurrently -k -n VITE,ELECTRON \"vite\" \"wait-on http://localhost:5173 && electron . --dev\"",
     "build:electron": "tsc -p tsconfig.electron.json",
