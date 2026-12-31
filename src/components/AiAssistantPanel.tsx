@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -109,14 +109,35 @@ export function AiAssistantPanel({
   }, [messages.length, isAsking]);
 
   // Tự giãn chiều cao ô nhập theo nội dung (tối đa ~5 dòng)
-  useEffect(() => {
+  const fitInputHeight = useCallback(() => {
     const el = inputRef.current;
-    if (!el) return;
+    if (!el || el.offsetWidth === 0) return;
     el.style.height = 'auto';
     // + viền trên/dưới để không hiện thanh cuộn thừa
     const border = el.offsetHeight - el.clientHeight;
     el.style.height = `${Math.min(el.scrollHeight + border, 120)}px`;
-  }, [question]);
+  }, []);
+
+  useEffect(fitInputHeight, [question, focusDocName, fitInputHeight]);
+
+  // Khung rộng ra / hẹp lại thì chữ xuống dòng khác đi → tính lại chiều cao
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    let lastWidth = el.offsetWidth;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (el.offsetWidth === lastWidth) return;
+      lastWidth = el.offsetWidth;
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(fitInputHeight);
+    });
+    observer.observe(el);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [fitInputHeight]);
 
   const submitQuestion = async (raw: string) => {
     const clean = raw.trim();
@@ -278,7 +299,7 @@ export function AiAssistantPanel({
                     <span>Sao chép</span>
                   </button>
                   {msg.answer.modelLabel && (
-                    <span className="answer-model" title="Model AI đã trả lời câu này">
+                    <span className="answer-model" title="Model AI đã trả lời câu này và thời gian chờ">
                       {msg.answer.modelLabel}
                     </span>
                   )}

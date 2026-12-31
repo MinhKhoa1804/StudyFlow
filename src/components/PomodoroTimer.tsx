@@ -1,24 +1,36 @@
-import { useEffect, useRef, useState } from 'react';
-import { Coffee, Pause, Play, RotateCcw, SkipForward, Timer } from 'lucide-react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  Coffee,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  SkipForward,
+  SlidersHorizontal,
+  Timer,
+} from 'lucide-react';
+import { readStorage, writeStorage } from '../utils/storage';
 
-type PresetKey = '25-5' | '50-10';
+type TimerMode = 'standard' | 'custom';
 export type TimerPhase = 'focus' | 'break';
 
-const PRESET_STORAGE_KEY = 'studyflow.pomodoroPreset';
+interface PomodoroDurations {
+  focusMin: number;
+  breakMin: number;
+}
 
-const POMODORO_PRESETS: Record<
-  PresetKey,
-  { label: string; focusMin: number; breakMin: number }
-> = {
-  '25-5': { label: '25/5', focusMin: 25, breakMin: 5 },
-  '50-10': { label: '50/10', focusMin: 50, breakMin: 10 },
-};
+const MODE_STORAGE_KEY = 'studyflow.pomodoroPreset';
+const CUSTOM_STORAGE_KEY = 'studyflow.pomodoroCustom';
+
+const STANDARD: PomodoroDurations = { focusMin: 25, breakMin: 5 };
+/** Số điền sẵn trong ô khi bạn chưa từng tự chọn thời gian. */
+const CUSTOM_SUGGESTION: PomodoroDurations = { focusMin: 45, breakMin: 10 };
+const MAX_FOCUS_MIN = 180;
+const MAX_BREAK_MIN = 60;
 
 interface PomodoroTimerProps {
-  onPhaseComplete: (
-    finishedPhase: TimerPhase,
-    durations: { focusMin: number; breakMin: number }
-  ) => void;
+  onPhaseComplete: (finishedPhase: TimerPhase, durations: PomodoroDurations) => void;
 }
 
 function playGentleChime(): void {
@@ -61,25 +73,131 @@ function formatSeconds(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function loadPreset(): PresetKey {
-  try {
-    const saved = window.localStorage.getItem(PRESET_STORAGE_KEY);
-    if (saved === '25-5' || saved === '50-10') return saved;
-  } catch {
-    // ignore
-  }
-  return '25-5';
+function parseMinutes(text: string, max: number): number | null {
+  const value = Number(text);
+  return text.trim() !== '' && Number.isInteger(value) && value >= 1 && value <= max
+    ? value
+    : null;
+}
+
+function loadCustom(): PomodoroDurations | null {
+  const saved = readStorage(CUSTOM_STORAGE_KEY);
+  // Bản cũ có sẵn mốc 50/10: ai đang dùng thì giữ lại thành thời gian tự chọn
+  const text = saved ?? (readStorage(MODE_STORAGE_KEY) === '50-10' ? '50-10' : '');
+  const [focusText = '', breakText = ''] = text.split('-');
+  const focusMin = parseMinutes(focusText, MAX_FOCUS_MIN);
+  const breakMin = parseMinutes(breakText, MAX_BREAK_MIN);
+  return focusMin && breakMin ? { focusMin, breakMin } : null;
+}
+
+function loadMode(): TimerMode {
+  const saved = readStorage(MODE_STORAGE_KEY);
+  return (saved === 'custom' || saved === '50-10') && loadCustom() ? 'custom' : 'standard';
+}
+
+interface MinutesFieldProps {
+  label: string;
+  value: string;
+  max: number;
+  autoFocus?: boolean;
+  onChange: (value: string) => void;
+}
+
+function MinutesField({ label, value, max, autoFocus, onChange }: MinutesFieldProps) {
+  const isInvalid = parseMinutes(value, max) === null;
+  // Nút + / − nhảy theo mốc 5 phút: 7 → 10, 12 → 10
+  const step = (direction: 1 | -1) => {
+    const current = Number(value) || 0;
+    const next =
+      direction === 1 ? Math.floor(current / 5) * 5 + 5 : Math.ceil(current / 5) * 5 - 5;
+    onChange(String(Math.min(max, Math.max(1, next))));
+  };
+  return (
+    <div className="pomo-field">
+      <span className="pomo-field-label">{label}</span>
+      <div className={`pomo-stepper ${isInvalid ? 'is-invalid' : ''}`}>
+        <button type="button" onClick={() => step(-1)} aria-label={`${label}: bớt 5 phút`}>
+          <Minus size={13} />
+        </button>
+        <input
+          type="text"
+          inputMode="numeric"
+          maxLength={3}
+          value={value}
+          autoFocus={autoFocus}
+          aria-label={`${label} (phút)`}
+          aria-invalid={isInvalid}
+          onFocus={(e) => e.target.select()}
+          onChange={(e) => onChange(e.target.value.replace(/\D/g, ''))}
+        />
+        <button type="button" onClick={() => step(1)} aria-label={`${label}: thêm 5 phút`}>
+          <Plus size={13} />
+        </button>
+      </div>
+      <span className="pomo-field-unit">phút</span>
+    </div>
+  );
+}
+
+interface CustomTimeFormProps {
+  initial: PomodoroDurations;
+  willReset: boolean;
+  onApply: (durations: PomodoroDurations) => void;
+  onClose: () => void;
+}
+
+function CustomTimeForm({ initial, willReset, onApply, onClose }: CustomTimeFormProps) {
+  const [focusText, setFocusText] = useState(String(initial.focusMin));
+  const [breakText, setBreakText] = useState(String(initial.breakMin));
+  const focusMin = parseMinutes(focusText, MAX_FOCUS_MIN);
+  const breakMin = parseMinutes(breakText, MAX_BREAK_MIN);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (focusMin && breakMin) onApply({ focusMin, breakMin });
+  };
+
+  return (
+    <form
+      className="pomo-popover"
+      aria-label="Tự chọn thời gian Pomodoro"
+      onSubmit={handleSubmit}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape') return;
+        e.stopPropagation();
+        onClose();
+      }}
+    >
+      <MinutesField
+        label="Học"
+        value={focusText}
+        max={MAX_FOCUS_MIN}
+        autoFocus
+        onChange={setFocusText}
+      />
+      <MinutesField label="Nghỉ" value={breakText} max={MAX_BREAK_MIN} onChange={setBreakText} />
+      <p className="pomo-popover-hint">
+        Học 1–{MAX_FOCUS_MIN} phút, nghỉ 1–{MAX_BREAK_MIN} phút.
+        {willReset && ' Đồng hồ đang chạy sẽ đếm lại từ đầu.'}
+      </p>
+      <button type="submit" className="primary-btn" disabled={!focusMin || !breakMin}>
+        Dùng thời gian này
+      </button>
+    </form>
+  );
 }
 
 export function PomodoroTimer({ onPhaseComplete }: PomodoroTimerProps) {
-  const [preset, setPreset] = useState<PresetKey>(loadPreset);
+  const [mode, setMode] = useState<TimerMode>(loadMode);
+  const [custom, setCustom] = useState<PomodoroDurations | null>(loadCustom);
+  const [isEditing, setIsEditing] = useState(false);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const config = mode === 'custom' && custom ? custom : STANDARD;
   const [phase, setPhase] = useState<TimerPhase>('focus');
   /** Thời điểm (ms) đồng hồ về 0 — chỉ có khi đang chạy. */
   const [endAt, setEndAt] = useState<number | null>(null);
   /** Số giây còn lại khi đang tạm dừng. */
-  const [pausedSeconds, setPausedSeconds] = useState(
-    () => POMODORO_PRESETS[loadPreset()].focusMin * 60
-  );
+  const [pausedSeconds, setPausedSeconds] = useState(() => config.focusMin * 60);
   const [now, setNow] = useState(() => Date.now());
 
   const onPhaseCompleteRef = useRef(onPhaseComplete);
@@ -87,19 +205,20 @@ export function PomodoroTimer({ onPhaseComplete }: PomodoroTimerProps) {
   const handledEndRef = useRef<number | null>(null);
 
   const isRunning = endAt !== null;
-  const config = POMODORO_PRESETS[preset];
   const phaseTotalSeconds = (phase === 'focus' ? config.focusMin : config.breakMin) * 60;
   const secondsLeft = isRunning
     ? Math.max(0, Math.ceil((endAt - now) / 1000))
     : pausedSeconds;
 
+  // Bấm ra ngoài thì đóng bảng chọn thời gian
   useEffect(() => {
-    try {
-      window.localStorage.setItem(PRESET_STORAGE_KEY, preset);
-    } catch {
-      // ignore
-    }
-  }, [preset]);
+    if (!isEditing) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!pickerRef.current?.contains(e.target as Node)) setIsEditing(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    return () => window.removeEventListener('pointerdown', handlePointerDown, true);
+  }, [isEditing]);
 
   // Đếm theo đồng hồ hệ thống nên không bị chậm khi cửa sổ thu nhỏ
   useEffect(() => {
@@ -160,41 +279,65 @@ export function PomodoroTimer({ onPhaseComplete }: PomodoroTimerProps) {
     }
   };
 
-  const handleSelectPreset = (nextPreset: PresetKey) => {
-    setPreset(nextPreset);
-    setPhase('focus');
+  const resetTo = (focusMin: number) => {
     setEndAt(null);
-    setPausedSeconds(POMODORO_PRESETS[nextPreset].focusMin * 60);
+    setPhase('focus');
+    setPausedSeconds(focusMin * 60);
   };
 
-  const handleReset = () => {
-    setEndAt(null);
-    setPhase('focus');
-    setPausedSeconds(config.focusMin * 60);
+  const handleUseStandard = () => {
+    setMode('standard');
+    writeStorage(MODE_STORAGE_KEY, 'standard');
+    setIsEditing(false);
+    resetTo(STANDARD.focusMin);
   };
 
-  const handleSkipBreak = () => {
-    setEndAt(null);
-    setPhase('focus');
-    setPausedSeconds(config.focusMin * 60);
+  const handleUseCustom = (next: PomodoroDurations) => {
+    setCustom(next);
+    setMode('custom');
+    writeStorage(CUSTOM_STORAGE_KEY, `${next.focusMin}-${next.breakMin}`);
+    writeStorage(MODE_STORAGE_KEY, 'custom');
+    setIsEditing(false);
+    resetTo(next.focusMin);
   };
+
+  const handleReset = () => resetTo(config.focusMin);
 
   const progress = phaseTotalSeconds > 0 ? 1 - secondsLeft / phaseTotalSeconds : 0;
 
   return (
     <div className={`pomodoro-widget is-${phase} ${isRunning ? 'is-running' : ''}`}>
-      <div className="pomo-presets" role="group" aria-label="Chế độ Pomodoro">
-        {(['25-5', '50-10'] as PresetKey[]).map((key) => (
-          <button
-            key={key}
-            type="button"
-            className={`pomo-preset-btn ${preset === key ? 'is-active' : ''}`}
-            onClick={() => handleSelectPreset(key)}
-            title={`Chế độ ${POMODORO_PRESETS[key].focusMin} phút học / ${POMODORO_PRESETS[key].breakMin} phút nghỉ`}
-          >
-            {POMODORO_PRESETS[key].label}
-          </button>
-        ))}
+      <div className="pomo-presets" role="group" aria-label="Chế độ Pomodoro" ref={pickerRef}>
+        <button
+          type="button"
+          className={`pomo-preset-btn ${mode === 'standard' ? 'is-active' : ''}`}
+          onClick={handleUseStandard}
+          title={`${STANDARD.focusMin} phút học / ${STANDARD.breakMin} phút nghỉ`}
+        >
+          {STANDARD.focusMin}/{STANDARD.breakMin}
+        </button>
+        <button
+          type="button"
+          className={`pomo-preset-btn ${mode === 'custom' ? 'is-active' : ''}`}
+          onClick={() => setIsEditing((open) => !open)}
+          aria-expanded={isEditing}
+          title={
+            custom
+              ? `Thời gian bạn chọn: ${custom.focusMin} phút học / ${custom.breakMin} phút nghỉ. Bấm để đổi.`
+              : 'Tự chọn thời gian học và nghỉ'
+          }
+        >
+          <SlidersHorizontal size={11} />
+          {custom ? `${custom.focusMin}/${custom.breakMin}` : 'Tự chọn'}
+        </button>
+        {isEditing && (
+          <CustomTimeForm
+            initial={custom ?? CUSTOM_SUGGESTION}
+            willReset={isRunning}
+            onApply={handleUseCustom}
+            onClose={() => setIsEditing(false)}
+          />
+        )}
       </div>
 
       <div
@@ -223,7 +366,7 @@ export function PomodoroTimer({ onPhaseComplete }: PomodoroTimerProps) {
         <button
           type="button"
           className="pomo-ctrl-btn"
-          onClick={handleSkipBreak}
+          onClick={handleReset}
           title="Bỏ qua giờ nghỉ, quay lại học"
           aria-label="Bỏ qua giờ nghỉ"
         >

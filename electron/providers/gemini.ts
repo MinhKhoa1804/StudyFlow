@@ -1,4 +1,5 @@
 import {
+  AiError,
   aiError,
   aiFetch,
   AiGenerateRequest,
@@ -11,8 +12,20 @@ const LABEL = 'Gemini';
 // STUDYFLOW_GEMINI_BASE chỉ dùng khi kiểm thử với máy chủ giả lập trên máy
 const BASE =
   process.env.STUDYFLOW_GEMINI_BASE || 'https://generativelanguage.googleapis.com/v1beta';
-const LIST_TIMEOUT_MS = 30_000;
+const LIST_TIMEOUT_MS = 15_000;
 const MAX_ATTEMPTS = 5;
+
+/** Google luôn trỏ tên này tới bản Flash mới nhất: nhanh, có gói miễn phí, không sợ lỗi thời. */
+const MAIN_MODEL = 'gemini-flash-latest';
+/**
+ * Mức "suy nghĩ" trước khi trả lời. Không đặt thì nhiều model tự dùng mức cao và mất cả phút;
+ * hỏi đáp trên đoạn trích có sẵn thì mức thấp là đủ.
+ */
+const THINKING_LEVEL = 'low';
+/** Phần thời gian chờ tối đa cho 1 model trước khi chuyển sang model khác. */
+const ATTEMPT_SHARE = 0.28;
+const CHOSEN_MODEL_SHARE = 0.65;
+const MIN_ATTEMPT_SHARE = 0.1;
 
 const EXCLUDED_MODEL_KEYWORDS = [
   'embedding',
@@ -30,14 +43,12 @@ const EXCLUDED_MODEL_KEYWORDS = [
   'gemma',
 ];
 
-/**
- * Xếp hạng khi chọn "Tự động": ưu tiên model đời mới, nhanh và có gói miễn phí.
- * "gemini-flash-latest" luôn được Google trỏ tới bản Flash mới nhất nên không sợ lỗi thời.
- */
+/** Xếp hạng khi chọn "Tự động": ưu tiên model đời mới, nhanh và có gói miễn phí. */
 function scoreModel(id: string): number {
   const lower = id.toLowerCase();
-  if (lower === 'gemini-helium') return 1000;
-  if (lower === 'gemini-flash-latest') return 900;
+  if (lower === MAIN_MODEL) return 900;
+  // Mạnh nhưng suy nghĩ lâu → chỉ dùng khi người dùng tự chọn, hoặc khi các bản Flash đều bận
+  if (lower === 'gemini-helium') return 100;
   const version = parseFloat(/gemini-(\d+(?:\.\d+)?)/.exec(lower)?.[1] ?? '0');
   let score = version * 15;
   if (lower.includes('flash')) score += 300;
@@ -76,8 +87,12 @@ const listModels = cachedModelList(async (apiKey) => {
     .sort((a, b) => scoreModel(b.id) - scoreModel(a.id));
 });
 
-/** Model đã trả lời thành công gần nhất (theo khóa), dùng ngay lần sau cho nhanh. */
-const lastWorkingModel = new Map<string, string>();
+/** Model dự phòng vừa trả lời được (theo khóa): dùng tiếp nửa tiếng rồi quay lại model chính. */
+const backupModel = new Map<string, { id: string; until: number }>();
+const BACKUP_MODEL_MS = 30 * 60 * 1000;
+
+/** Model đã báo không nhận tham số mức suy nghĩ. */
+const modelsWithoutThinkingLevel = new Set<string>();
 
 /** Đổi JSON Schema chuẩn sang kiểu của Gemini (kiểu viết hoa, không có additionalProperties). */
 function toGeminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
@@ -110,62 +125,104 @@ async function readErrorDetail(res: Response): Promise<string> {
 }
 
 async function generate(request: AiGenerateRequest): Promise<{ text: string; model: string }> {
-  const { apiKey, model } = request;
-  // Tạo nội dung 1 lần (có thể nặng vài MB vì chứa file) rồi dùng lại cho mọi model
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: request.system }] },
-    contents: [{ role: 'user', parts: request.parts.map(toGeminiPart) }],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: 'application/json',
-      responseSchema: toGeminiSchema(request.schema),
-    },
-  });
+  const { apiKey, model, timeoutMs } = request;
+  const isAuto = model === 'auto';
+  // Nội dung có thể nặng vài MB vì chứa file → chỉ tạo 1 lần cho mỗi kiểu rồi dùng lại
+  const bodies = new Map<boolean, string>();
+  const bodyFor = (withThinkingLevel: boolean): string => {
+    let body = bodies.get(withThinkingLevel);
+    if (body === undefined) {
+      body = JSON.stringify({
+        systemInstruction: { parts: [{ text: request.system }] },
+        contents: [{ role: 'user', parts: request.parts.map(toGeminiPart) }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: toGeminiSchema(request.schema),
+          ...(withThinkingLevel ? { thinkingConfig: { thinkingLevel: THINKING_LEVEL } } : {}),
+        },
+      });
+      bodies.set(withThinkingLevel, body);
+    }
+    return body;
+  };
 
-  // Thứ tự thử: model người dùng chọn → model chạy tốt lần trước → danh sách mới nhất từ Google
-  const queue: string[] = [];
-  const remembered = lastWorkingModel.get(apiKey);
-  if (model !== 'auto') queue.push(model);
-  else if (remembered) queue.push(remembered);
+  // Thứ tự thử: model người dùng chọn (hoặc model chính) → bản Lite → các model còn lại
+  const backup = backupModel.get(apiKey);
+  const firstChoice = isAuto
+    ? backup && backup.until > Date.now()
+      ? backup.id
+      : MAIN_MODEL
+    : model;
+  const queue: string[] = [firstChoice];
 
+  const deadline = Date.now() + timeoutMs;
   const tried = new Set<string>();
   let hasLoadedList = false;
   let lastStatus = 0;
   let lastDetail = '';
+  let lastError: AiError | null = null;
 
   while (tried.size < MAX_ATTEMPTS) {
     if (queue.length === 0) {
       if (hasLoadedList) break;
       hasLoadedList = true;
-      const models = await listModels(apiKey);
-      if (models.length === 0) {
+      let ids: string[];
+      try {
+        ids = (await listModels(apiKey)).map((m) => m.id);
+      } catch (err) {
+        if (lastStatus === 404) throw err;
+        break; // báo lỗi của model vừa thử, đúng nguyên nhân hơn
+      }
+      if (ids.length === 0) {
         throw new Error(
           'API Key này không có model Gemini nào khả dụng. Hãy tạo key mới tại aistudio.google.com.'
         );
       }
-      queue.push(...models.map((m) => m.id).filter((id) => !tried.has(id)));
-      if (queue.length === 0) break;
+      // Bản Flash đang bận thì các bản Flash khác thường cũng bận → thử bản Lite trước
+      const lite = ids.find((id) => id.includes('flash-lite'));
+      queue.push(...(lite ? [lite] : []), ...ids);
     }
-    const candidate = queue.shift()!;
+    const candidate = queue.shift();
+    if (candidate === undefined) break;
     if (tried.has(candidate)) continue;
+
+    const timeLeft = deadline - Date.now();
+    if (tried.size > 0 && timeLeft < timeoutMs * MIN_ATTEMPT_SHARE) break;
+    const share = !isAuto && candidate === model ? CHOSEN_MODEL_SHARE : ATTEMPT_SHARE;
     tried.add(candidate);
 
-    const res = await aiFetch(
-      LABEL,
-      `${BASE}/models/${encodeURIComponent(candidate)}:generateContent`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body,
-      },
-      request.timeoutMs
-    );
-    if (res.ok) {
-      const text = await readAnswer(res);
-      lastWorkingModel.set(apiKey, candidate);
-      return { text, model: candidate };
+    const withThinkingLevel = !modelsWithoutThinkingLevel.has(candidate);
+    let res: Response;
+    try {
+      res = await aiFetch(
+        LABEL,
+        `${BASE}/models/${encodeURIComponent(candidate)}:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: bodyFor(withThinkingLevel),
+        },
+        Math.min(timeLeft, timeoutMs * share)
+      );
+      if (res.ok) {
+        const text = await readAnswer(res);
+        if (isAuto && candidate !== MAIN_MODEL && candidate !== firstChoice) {
+          backupModel.set(apiKey, { id: candidate, until: Date.now() + BACKUP_MODEL_MS });
+        }
+        return { text, model: candidate };
+      }
+    } catch (err) {
+      // Model này quá chậm (hoặc trả về rỗng khi tự chọn) → thử model kế tiếp
+      const canTryAnother =
+        err instanceof AiError &&
+        (err.failure === 'timeout' || (err.failure === 'empty' && isAuto));
+      if (!canTryAnother) throw err;
+      lastError = err;
+      continue;
     }
 
+    lastError = null;
     lastStatus = res.status;
     lastDetail = await readErrorDetail(res);
     const detail = lastDetail.toLowerCase();
@@ -175,13 +232,21 @@ async function generate(request: AiGenerateRequest): Promise<{ text: string; mod
     if (res.status === 413 || detail.includes('payload size') || detail.includes('too large')) {
       throw aiError(LABEL, 'too-large');
     }
+    if (res.status === 400 && withThinkingLevel && detail.includes('thinking')) {
+      // Model không nhận mức suy nghĩ này → hỏi lại chính nó, bỏ tham số đó
+      modelsWithoutThinkingLevel.add(candidate);
+      tried.delete(candidate);
+      queue.unshift(candidate);
+      continue;
+    }
     // 404: model bị gỡ · 429: hết lượt riêng của model · 5xx: quá tải ·
     // 400 khi tự chọn: model mới chưa nhận kiểu yêu cầu này → thử model kế tiếp
     const canTryAnother =
-      [404, 429, 500, 503].includes(res.status) || (res.status === 400 && model === 'auto');
+      [404, 429, 500, 503].includes(res.status) || (res.status === 400 && isAuto);
     if (!canTryAnother) break;
   }
 
+  if (lastError) throw lastError;
   if (lastStatus === 429) throw aiError(LABEL, 'rate-limit');
   if (lastStatus === 500 || lastStatus === 503) throw aiError(LABEL, 'overloaded');
   throw new Error(`Lỗi từ máy chủ Gemini (mã ${lastStatus})${lastDetail ? `: ${lastDetail}` : '.'}`);

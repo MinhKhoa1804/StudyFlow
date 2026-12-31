@@ -65,34 +65,65 @@ export type AiFailure =
   | 'empty'
   | 'cut-off';
 
+export class AiError extends Error {
+  readonly failure: AiFailure;
+  constructor(message: string, failure: AiFailure) {
+    super(message);
+    this.failure = failure;
+  }
+}
+
 /** Lỗi đã dịch sang tiếng Việt dễ hiểu, dùng chung cho mọi hãng. */
-export function aiError(label: string, failure: AiFailure): Error {
+export function aiError(label: string, failure: AiFailure, code = ''): AiError {
   const messages: Record<AiFailure, string> = {
     'bad-key': `API Key của ${label} chưa đúng hoặc không có quyền truy cập. Hãy kiểm tra lại trong phần Cài đặt.`,
     'no-credit': `Tài khoản ${label} đã hết tiền hoặc hết hạn mức. Bạn nạp thêm, hoặc đổi sang hãng AI khác trong Cài đặt nhé.`,
     'rate-limit': `${label} đang vượt giới hạn lượt gọi. Bạn chờ khoảng 1 phút rồi hỏi lại nhé.`,
     overloaded: `Máy chủ ${label} đang quá tải tạm thời. Bạn chờ vài giây rồi bấm Hỏi AI lại nhé.`,
-    timeout: `${label} trả lời quá lâu. Bạn kiểm tra mạng rồi hỏi lại nhé.`,
-    network: `Không kết nối được tới ${label}. Bạn hãy kiểm tra lại kết nối Internet nhé.`,
+    timeout: `${label} trả lời quá lâu (có thể máy chủ đang bận). Bạn hỏi lại, hoặc đổi model trong Cài đặt nhé.`,
+    network: `Đã thử vài lần nhưng không kết nối được tới ${label}. Bạn hãy kiểm tra lại kết nối Internet nhé.${code ? ` (mã lỗi: ${code})` : ''}`,
     'too-large': `Ảnh / PDF scan quá nặng để gửi cho ${label}. Bạn thử tách file lớn thành file nhỏ hơn, hoặc hỏi riêng từng tài liệu nhé.`,
     refused: `${label} từ chối trả lời câu hỏi này. Bạn thử diễn đạt khác nhé.`,
     empty: `${label} không trả về nội dung. Bạn hãy thử hỏi lại rõ hơn nhé.`,
     'cut-off': `Câu trả lời của ${label} bị cắt giữa chừng vì quá dài. Bạn thử hỏi hẹp hơn nhé.`,
   };
-  return new Error(messages[failure]);
+  return new AiError(messages[failure], failure);
 }
 
-/** Gọi máy chủ AI bằng fetch, đổi lỗi mạng / quá giờ thành thông báo dễ hiểu. */
+/** Rớt kết nối thoáng qua (Wi-Fi vừa bật, máy chủ ngắt giữa chừng…) → tự thử lại sau các khoảng nghỉ này. */
+const NETWORK_RETRY_DELAYS_MS = [700, 1800];
+
+function networkErrorCode(err: unknown): string {
+  const cause = err instanceof Error ? (err.cause as { code?: unknown } | undefined) : undefined;
+  return typeof cause?.code === 'string' ? cause.code : '';
+}
+
+/**
+ * Gọi máy chủ AI bằng fetch và đọc hết phản hồi trong thời gian cho phép.
+ * Tự thử lại khi rớt mạng, đổi lỗi mạng / quá giờ thành thông báo dễ hiểu.
+ */
 export async function aiFetch(
   label: string,
   url: string,
   init: RequestInit,
   timeoutMs: number
 ): Promise<Response> {
-  try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-  } catch (err) {
-    const name = err instanceof Error ? err.name : '';
-    throw aiError(label, name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'network');
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+      const res = await fetch(url, { ...init, signal });
+      // Đọc nội dung ngay tại đây để rớt mạng / quá giờ giữa chừng cũng được xử lý như nhau
+      const text = await res.text();
+      return new Response(text || null, { status: res.status });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'TimeoutError' || name === 'AbortError') throw aiError(label, 'timeout');
+      const delay = NETWORK_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || Date.now() + delay >= deadline) {
+        throw aiError(label, 'network', networkErrorCode(err));
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
   }
 }

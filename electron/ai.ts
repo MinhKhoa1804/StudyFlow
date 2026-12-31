@@ -33,7 +33,7 @@ export interface AiAnswerResult {
   fromDocuments: string;
   citations: AiCitationResult[];
   aiExplanation: string;
-  /** Hãng và model đã trả lời, ví dụ "Gemini · gemini-flash-latest". */
+  /** Hãng, model đã trả lời và thời gian chờ, ví dụ "Gemini · gemini-flash-latest · 8 giây". */
   modelLabel?: string;
 }
 
@@ -465,6 +465,7 @@ export async function askAiWithDocuments(params: {
     : `${historyText}Môn "${params.subjectName}" hiện chưa có tài liệu nào được tải lên.\n\nCâu hỏi hiện tại của sinh viên: ${cleanQuestion}`;
 
   const skippedNote = buildSkippedNote(attachments.skipped);
+  const askedAt = Date.now();
   const { text: rawText, model } = await provider.generate({
     apiKey,
     model: params.model.trim() || 'auto',
@@ -473,7 +474,8 @@ export async function askAiWithDocuments(params: {
     schema: ANSWER_SCHEMA,
     timeoutMs: hasAttachments ? REQUEST_TIMEOUT_WITH_FILES_MS : REQUEST_TIMEOUT_MS,
   });
-  const modelLabel = `${provider.label} · ${model}`;
+  const seconds = Math.max(1, Math.round((Date.now() - askedAt) / 1000));
+  const modelLabel = `${provider.label} · ${model} · ${seconds} giây`;
 
   const withSkippedNote = (text: string): string =>
     skippedNote ? (text ? `${text}\n\n${skippedNote}` : skippedNote) : text;
