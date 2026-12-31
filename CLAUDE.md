@@ -48,7 +48,6 @@ StudyFlow-MVP/
 │   └── preload.ts         # Cầu nối window.studyflow (+ getPathForFile cho kéo-thả)
 ├── public/
 │   ├── pdfjs/             # (tự sinh) wasm, cmaps, standard_fonts, iccs của PDF.js
-│   ├── studyflow-logo.jpg # Logo gốc StudyFlow
 │   └── studyflow-icon.png # Biểu tượng cửa sổ & thanh tiêu đề
 ├── src/
 │   ├── components/
