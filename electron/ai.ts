@@ -1,5 +1,7 @@
 import fs from 'fs';
 import { PDFDocument } from 'pdf-lib';
+import { AI_PROVIDERS } from './providers';
+import type { AiInputPart, AiModelInfo, AiProviderId } from './providers/types';
 
 export interface SearchableChunk {
   documentName: string;
@@ -7,7 +9,7 @@ export interface SearchableChunk {
   content: string;
 }
 
-/** Tài liệu không có chữ (ảnh, PDF scan) → gửi nguyên file cho Gemini tự đọc. */
+/** Tài liệu không có chữ (ảnh, PDF scan) → gửi nguyên file cho AI tự đọc. */
 export interface VisualDocument {
   name: string;
   ext: string;
@@ -31,6 +33,8 @@ export interface AiAnswerResult {
   fromDocuments: string;
   citations: AiCitationResult[];
   aiExplanation: string;
+  /** Hãng và model đã trả lời, ví dụ "Gemini · gemini-flash-latest". */
+  modelLabel?: string;
 }
 
 /** Một lượt hỏi đáp trước đó, giúp AI hiểu câu hỏi nối tiếp ("giải thích ý 2 kỹ hơn"). */
@@ -39,16 +43,12 @@ export interface PreviousTurn {
   answer: AiAnswerResult;
 }
 
-// STUDYFLOW_GEMINI_BASE chỉ dùng khi kiểm thử với máy chủ giả lập trên máy
-const GEMINI_BASE =
-  process.env.STUDYFLOW_GEMINI_BASE || 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 90_000;
 /** Đọc ảnh / PDF scan lâu hơn nên cho chờ lâu hơn. */
 const REQUEST_TIMEOUT_WITH_FILES_MS = 180_000;
-const MODEL_LIST_CACHE_MS = 10 * 60 * 1000;
 
 /**
- * Gemini chỉ nhận tối đa ~20 MB cho cả yêu cầu, mà file gửi kèm phải mã hóa
+ * Gemini chỉ nhận tối đa ~20 MB cho cả yêu cầu (các hãng khác nhận nhiều hơn), mà file gửi kèm phải mã hóa
  * base64 (phình thêm 1/3). 12 MB file gốc ≈ 16 MB sau mã hóa → còn chỗ cho chữ.
  */
 export const MAX_INLINE_FILE_BYTES = 12 * 1024 * 1024;
@@ -71,22 +71,6 @@ const STOPWORDS = new Set([
   'nhu', 'hay', 'thi', 'ma', 'de', 'nhe', 'a', 'oi', 'cai', 'nhieu', 'it',
   'is', 'are', 'the', 'and', 'for', 'with', 'that', 'this', 'what', 'how',
 ]);
-
-const EXCLUDED_MODEL_KEYWORDS = [
-  'embedding',
-  'imagen',
-  'veo',
-  'aqa',
-  'tts',
-  'audio',
-  'image',
-  'robotics',
-  'computer-use',
-  'deep-research',
-  'nano',
-  'live',
-  'gemma',
-];
 
 function foldVietnamese(text: string): string {
   return text
@@ -173,62 +157,8 @@ export function searchRelevantChunks(
   return allChunks.slice(0, maxChunks);
 }
 
-function scoreModelPriority(modelId: string): number {
-  const lower = modelId.toLowerCase();
-  let score = 0;
-
-  if (lower.includes('flash')) score += 100;
-  if (lower === 'gemini-flash-latest') score += 90;
-  if (!lower.includes('lite')) score += 20;
-  if (!lower.includes('preview') && !lower.includes('exp')) score += 10;
-
-  const verMatch = lower.match(/gemini-(\d+(?:\.\d+)?)/);
-  if (verMatch) {
-    score += Math.round(parseFloat(verMatch[1]) * 15);
-  }
-
-  return score;
-}
-
-function friendlyNetworkError(err: unknown, timeoutMs: number): Error {
-  const name = err instanceof Error ? err.name : '';
-  if (name === 'TimeoutError' || name === 'AbortError') {
-    return new Error(
-      `Gemini trả lời quá lâu (hơn ${Math.round(timeoutMs / 1000)} giây). Bạn kiểm tra mạng rồi hỏi lại nhé.`
-    );
-  }
-  return new Error(
-    'Không kết nối được tới Gemini API. Bạn hãy kiểm tra lại kết nối Internet nhé.'
-  );
-}
-
-async function geminiFetch(
-  url: string,
-  apiKey: string,
-  init: RequestInit = {},
-  timeoutMs = REQUEST_TIMEOUT_MS
-): Promise<Response> {
-  try {
-    return await fetch(url, {
-      ...init,
-      headers: {
-        ...(init.headers ?? {}),
-        // Gửi key qua header thay vì đặt trong đường dẫn URL
-        'x-goog-api-key': apiKey,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err) {
-    throw friendlyNetworkError(err, timeoutMs);
-  }
-}
-
-type GeminiPart =
-  | { text: string }
-  | { inlineData: { mimeType: string; data: string } };
-
 interface PreparedAttachments {
-  parts: GeminiPart[];
+  parts: AiInputPart[];
   included: string[];
   skipped: { name: string; reason: string }[];
 }
@@ -286,7 +216,9 @@ async function buildPdfSubset(filePath: string, pages: number[]): Promise<Buffer
 }
 
 interface AttachmentCandidate {
+  /** Tên hiện cho người dùng khi file bị bỏ qua. */
   name: string;
+  fileName: string;
   mimeType: string;
   size: number;
   label: string;
@@ -329,6 +261,7 @@ async function prepareVisualAttachments(docs: VisualDocument[]): Promise<Prepare
       const mapping = pages.map((page, i) => `${i + 1}→${page}`).join(', ');
       candidates.push({
         name: `${doc.name} (các trang scan ${formatPageList(pages)})`,
+        fileName: doc.name,
         mimeType,
         size: subset.length,
         label: `[Các trang scan (không có chữ để trích) tách ra từ PDF | File: ${doc.name} | File đính kèm sau đây chỉ gồm ${pages.length} trang của file gốc. Thứ tự trang đính kèm → SỐ TRANG GỐC: ${mapping}. Khi trích dẫn, "page" BẮT BUỘC là số trang gốc.]`,
@@ -346,6 +279,7 @@ async function prepareVisualAttachments(docs: VisualDocument[]): Promise<Prepare
     }
     candidates.push({
       name: doc.name,
+      fileName: doc.name,
       mimeType,
       size,
       label:
@@ -368,16 +302,16 @@ async function prepareVisualAttachments(docs: VisualDocument[]): Promise<Prepare
       result.skipped.push({ name: item.name, reason: `nặng ${formatMegabytes(item.size)}` });
       continue;
     }
-    let data: string;
+    let base64: string;
     try {
-      data = item.load().toString('base64');
+      base64 = item.load().toString('base64');
     } catch {
       result.skipped.push({ name: item.name, reason: 'không đọc được file' });
       continue;
     }
     usedBytes += item.size;
-    result.parts.push({ text: item.label });
-    result.parts.push({ inlineData: { mimeType: item.mimeType, data } });
+    result.parts.push({ kind: 'text', text: item.label });
+    result.parts.push({ kind: 'file', name: item.fileName, mimeType: item.mimeType, base64 });
     result.included.push(item.name);
   }
 
@@ -392,147 +326,58 @@ function buildSkippedNote(skipped: PreparedAttachments['skipped']): string {
   ).replace(',0', '')} ảnh / trang scan (tối đa ${MAX_SCAN_PAGES_PER_PDF} trang scan mỗi file PDF) cho AI đọc, nên lần này AI **chưa đọc**: ${list}. Nếu cần, bạn có thể tách file lớn thành file nhỏ hơn.`;
 }
 
-const modelListCache = new Map<string, { at: number; models: string[] }>();
-/** Model đã trả lời thành công gần nhất (theo key), dùng ngay lần sau cho nhanh. */
-const lastWorkingModel = new Map<string, string>();
+/** Dạng câu trả lời bắt buộc, dùng chung cho mọi hãng AI. */
+const ANSWER_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    foundInDocuments: { type: 'boolean' },
+    fromDocuments: { type: 'string' },
+    citations: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          fileName: { type: 'string' },
+          page: { type: 'integer' },
+          quote: { type: 'string' },
+        },
+        required: ['fileName', 'page', 'quote'],
+        additionalProperties: false,
+      },
+    },
+    aiExplanation: { type: 'string' },
+  },
+  required: ['foundInDocuments', 'fromDocuments', 'citations', 'aiExplanation'],
+  additionalProperties: false,
+};
 
-export async function listAvailableGeminiModels(apiKey: string): Promise<string[]> {
-  const cached = modelListCache.get(apiKey);
-  if (cached && Date.now() - cached.at < MODEL_LIST_CACHE_MS) {
-    return cached.models;
-  }
-
-  const res = await geminiFetch(`${GEMINI_BASE}/models?pageSize=200`, apiKey);
-  if (!res.ok) {
-    if (res.status === 400 || res.status === 401 || res.status === 403) {
-      throw new Error(
-        'Gemini API Key chưa đúng hoặc không có quyền truy cập. Hãy kiểm tra lại trong phần Cài đặt.'
-      );
-    }
-    throw new Error(`Không lấy được danh sách model Gemini (mã ${res.status}).`);
-  }
-
-  const data = (await res.json()) as {
-    models?: Array<{
-      name?: string;
-      supportedGenerationMethods?: string[];
-    }>;
-  };
-
-  const candidates = (data.models ?? [])
-    .filter(
-      (m) =>
-        m.name &&
-        m.supportedGenerationMethods?.includes('generateContent') &&
-        m.name.toLowerCase().includes('gemini') &&
-        !EXCLUDED_MODEL_KEYWORDS.some((kw) => m.name!.toLowerCase().includes(kw))
-    )
-    .map((m) => m.name!.replace(/^models\//, ''));
-
-  const sorted = candidates.sort((a, b) => scoreModelPriority(b) - scoreModelPriority(a));
-  modelListCache.set(apiKey, { at: Date.now(), models: sorted });
-  return sorted;
-}
-
-/** Kiểm tra nhanh khóa API có dùng được không (nút "Kiểm tra Key" trong Cài đặt). */
-export async function testGeminiKey(
+/** Kiểm tra khóa và lấy danh sách model mới nhất từ chính hãng AI đó. */
+export async function checkAiKey(
+  providerId: AiProviderId,
   apiKey: string
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; models: AiModelInfo[] }> {
+  const provider = AI_PROVIDERS[providerId];
   const key = apiKey.trim();
   if (!key) {
-    return { ok: false, message: 'Bạn chưa nhập Gemini API Key.' };
+    return { ok: false, message: `Bạn chưa nhập API Key của ${provider.label}.`, models: [] };
   }
   try {
-    modelListCache.delete(key);
-    const models = await listAvailableGeminiModels(key);
-    if (models.length === 0) {
-      return {
-        ok: false,
-        message: 'Key hợp lệ nhưng không có model Gemini nào dùng được. Hãy tạo key mới.',
-      };
-    }
-    return {
-      ok: true,
-      message: `Key hoạt động tốt! Sẽ dùng model: ${models[0]}.`,
-    };
+    const models = await provider.listModels(key, true);
+    return models.length > 0
+      ? { ok: true, message: `Key hoạt động tốt! Có ${models.length} model dùng được.`, models }
+      : { ok: false, message: 'Key đúng nhưng không có model nào dùng được.', models };
   } catch (err) {
-    const message = err instanceof Error ? err.message : '';
     return {
       ok: false,
-      message: message.includes('API Key')
-        ? 'Key này chưa đúng hoặc đã bị vô hiệu hóa. Hãy bấm Copy lại key trong Google AI Studio rồi dán vào nhé.'
-        : message || 'Không kiểm tra được key.',
+      message: err instanceof Error && err.message ? err.message : 'Không kiểm tra được key.',
+      models: [],
     };
   }
 }
 
-/** Tạo nội dung yêu cầu 1 lần (có thể nặng vài MB vì chứa file) rồi dùng lại cho mọi model. */
-function buildGenerateContentBody(systemInstruction: string, parts: GeminiPart[]): string {
-  return JSON.stringify({
-    systemInstruction: {
-      parts: [{ text: systemInstruction }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts,
-      },
-    ],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          foundInDocuments: { type: 'BOOLEAN' },
-          fromDocuments: { type: 'STRING' },
-          citations: {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                fileName: { type: 'STRING' },
-                page: { type: 'INTEGER' },
-                quote: { type: 'STRING' },
-              },
-              required: ['fileName', 'page'],
-            },
-          },
-          aiExplanation: { type: 'STRING' },
-        },
-        required: [
-          'foundInDocuments',
-          'fromDocuments',
-          'citations',
-          'aiExplanation',
-        ],
-      },
-    },
-  });
-}
-
-async function callGenerateContent(
-  apiKey: string,
-  model: string,
-  body: string,
-  timeoutMs: number
-): Promise<Response> {
-  const endpoint = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`;
-  return geminiFetch(
-    endpoint,
-    apiKey,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-    },
-    timeoutMs
-  );
-}
-
-/** Các mã lỗi nên thử model khác: không tồn tại, hết lượt riêng của model, quá tải, lỗi máy chủ. */
-function shouldTryAnotherModel(status: number): boolean {
-  return status === 404 || status === 429 || status === 500 || status === 503;
+/** Vài model miễn phí vẫn bọc JSON trong ```json ... ``` dù đã yêu cầu JSON thuần. */
+function stripCodeFence(text: string): string {
+  return /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(text)?.[1] ?? text;
 }
 
 function buildHistoryText(history: PreviousTurn[]): string {
@@ -547,10 +392,13 @@ function buildHistoryText(history: PreviousTurn[]): string {
   return `Lịch sử hỏi đáp gần đây (chỉ để hiểu ngữ cảnh câu hỏi nối tiếp, KHÔNG phải tài liệu):\n${lines.join('\n\n')}\n\n`;
 }
 
-export async function askGeminiWithDocuments(params: {
+export async function askAiWithDocuments(params: {
+  provider: AiProviderId;
   apiKey: string;
   model: string;
   subjectName: string;
+  /** Có giá trị khi hỏi trong phiên riêng của 1 tài liệu. */
+  focusDocumentName?: string;
   question: string;
   hasAnyDocuments: boolean;
   relevantChunks: SearchableChunk[];
@@ -558,10 +406,11 @@ export async function askGeminiWithDocuments(params: {
   visualDocuments?: VisualDocument[];
   history?: PreviousTurn[];
 }): Promise<AiAnswerResult> {
+  const provider = AI_PROVIDERS[params.provider];
   const apiKey = params.apiKey.trim();
   if (!apiKey) {
     throw new Error(
-      'Bạn chưa nhập Gemini API Key. Hãy bấm nút "Cài đặt" ở góc trên để thêm khóa API.'
+      `Bạn chưa nhập API Key của ${provider.label}. Hãy bấm nút "Cài đặt" ở góc trên để thêm khóa API.`
     );
   }
 
@@ -587,6 +436,11 @@ export async function askGeminiWithDocuments(params: {
 
   const systemInstruction = [
     `Bạn là trợ lý học tập cho sinh viên đang học môn "${params.subjectName}".`,
+    ...(params.focusDocumentName
+      ? [
+          `Sinh viên đang hỏi riêng về tài liệu "${params.focusDocumentName}". "Tài liệu này" trong câu hỏi nghĩa là file đó.`,
+        ]
+      : []),
     'Nhiệm vụ: trả lời câu hỏi dựa trên các đoạn trích tài liệu được cung cấp và chia rõ thành 2 phần:',
     '1) "fromDocuments": CHỈ được tổng hợp từ thông tin thực sự có mặt trong các đoạn trích tài liệu hoặc các file ảnh / PDF scan đính kèm. Ghi rõ tên file và số trang khi trích dẫn. Nếu không có tài liệu hoặc thông tin không hề xuất hiện trong tài liệu, bắt buộc đặt foundInDocuments = false và viết rõ: "Không tìm thấy thông tin này trong tài liệu đã tải lên của môn học." Tuyệt đối KHÔNG bịa nguồn hoặc gán kiến thức ngoài vào phần này.',
     '2) "citations": liệt kê các nguồn đã dùng, "fileName" phải ghi CHÍNH XÁC tên file như trong đoạn trích hoặc trong nhãn [File: ...] đứng ngay trước file đính kèm, "page" là số trang của đoạn trích đó (với ảnh luôn là 1, với PDF scan làm theo hướng dẫn trong nhãn đứng trước file — nếu nhãn có bảng "thứ tự trang đính kèm → số trang gốc" thì phải ghi số trang gốc).',
@@ -610,129 +464,22 @@ export async function askGeminiWithDocuments(params: {
     ? `${historyText}Các đoạn trích tìm được trong tài liệu của môn "${params.subjectName}":\n\n${contextText}${skippedForPrompt}\n\nCâu hỏi hiện tại của sinh viên: ${cleanQuestion}${attachmentIntro}`
     : `${historyText}Môn "${params.subjectName}" hiện chưa có tài liệu nào được tải lên.\n\nCâu hỏi hiện tại của sinh viên: ${cleanQuestion}`;
 
-  const body = buildGenerateContentBody(systemInstruction, [
-    { text: userPrompt },
-    ...attachments.parts,
-  ]);
-  const timeoutMs = hasAttachments ? REQUEST_TIMEOUT_WITH_FILES_MS : REQUEST_TIMEOUT_MS;
   const skippedNote = buildSkippedNote(attachments.skipped);
-
-  // Thứ tự thử model: model người dùng chọn → model chạy tốt lần trước → danh sách tự dò
-  const requestedModel = params.model.trim();
-  const queue: string[] = [];
-  if (requestedModel && requestedModel !== 'auto') queue.push(requestedModel);
-  const remembered = lastWorkingModel.get(apiKey);
-  if (remembered && !queue.includes(remembered) && requestedModel === 'auto') {
-    queue.push(remembered);
-  }
-
-  const triedModels = new Set<string>();
-  let response: Response | null = null;
-  let usedModel = '';
-  let hasLoadedLiveList = false;
-
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (queue.length === 0) {
-      if (hasLoadedLiveList) break;
-      hasLoadedLiveList = true;
-      const liveModels = await listAvailableGeminiModels(apiKey);
-      if (liveModels.length === 0) {
-        throw new Error(
-          'API Key này không có model Gemini nào khả dụng. Hãy tạo key mới tại aistudio.google.com.'
-        );
-      }
-      queue.push(...liveModels.filter((m) => !triedModels.has(m)).slice(0, 3));
-      if (queue.length === 0) break;
-    }
-
-    const candidate = queue.shift()!;
-    if (triedModels.has(candidate)) continue;
-    triedModels.add(candidate);
-
-    response = await callGenerateContent(apiKey, candidate, body, timeoutMs);
-    usedModel = candidate;
-    if (response.ok || !shouldTryAnotherModel(response.status)) {
-      break;
-    }
-  }
-
-  if (!response) {
-    throw new Error('Không nhận được phản hồi từ máy chủ Gemini.');
-  }
-
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const errBody = (await response.json()) as { error?: { message?: string } };
-      detail = errBody.error?.message ?? '';
-    } catch {
-      detail = '';
-    }
-
-    if (response.status === 401 || response.status === 403) {
-      throw new Error(
-        'Gemini API Key chưa đúng hoặc không có quyền truy cập. Hãy kiểm tra lại trong phần Cài đặt.'
-      );
-    }
-    const lowerDetail = detail.toLowerCase();
-    if (
-      response.status === 413 ||
-      (hasAttachments && (lowerDetail.includes('size') || lowerDetail.includes('too large')))
-    ) {
-      throw new Error(
-        'Ảnh / PDF scan của môn này quá nặng để gửi cho Gemini. Bạn thử xóa bớt hoặc tách file lớn thành file nhỏ hơn rồi hỏi lại nhé.'
-      );
-    }
-    if (response.status === 400) {
-      throw new Error(
-        detail.toLowerCase().includes('api key')
-          ? 'Gemini API Key không hợp lệ. Bạn hãy kiểm tra và dán lại khóa mới trong Cài đặt.'
-          : `Yêu cầu tới Gemini chưa hợp lệ: ${detail || 'mã 400'}`
-      );
-    }
-    if (response.status === 429) {
-      throw new Error(
-        'Gemini API đang vượt giới hạn lượt gọi miễn phí. Bạn chờ khoảng 1 phút rồi hỏi lại nhé.'
-      );
-    }
-    if (response.status === 503 || response.status === 500) {
-      throw new Error(
-        'Máy chủ Gemini đang quá tải tạm thời. Bạn chờ vài giây rồi bấm Hỏi AI lại nhé.'
-      );
-    }
-    throw new Error(
-      `Lỗi từ máy chủ Gemini (mã ${response.status})${detail ? `: ${detail}` : '.'}`
-    );
-  }
-
-  lastWorkingModel.set(apiKey, usedModel);
-
-  const data = (await response.json()) as {
-    candidates?: Array<{
-      finishReason?: string;
-      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-    }>;
-    promptFeedback?: { blockReason?: string };
-  };
-
-  if (data.promptFeedback?.blockReason) {
-    throw new Error('Gemini từ chối trả lời câu hỏi này. Bạn thử diễn đạt khác nhé.');
-  }
-
-  const rawText = (data.candidates?.[0]?.content?.parts ?? [])
-    .filter((p) => !p.thought && typeof p.text === 'string')
-    .map((p) => p.text)
-    .join('')
-    .trim();
-  if (!rawText) {
-    throw new Error('Gemini không trả về nội dung. Bạn hãy thử hỏi lại rõ hơn nhé.');
-  }
+  const { text: rawText, model } = await provider.generate({
+    apiKey,
+    model: params.model.trim() || 'auto',
+    system: systemInstruction,
+    parts: [{ kind: 'text', text: userPrompt }, ...attachments.parts],
+    schema: ANSWER_SCHEMA,
+    timeoutMs: hasAttachments ? REQUEST_TIMEOUT_WITH_FILES_MS : REQUEST_TIMEOUT_MS,
+  });
+  const modelLabel = `${provider.label} · ${model}`;
 
   const withSkippedNote = (text: string): string =>
     skippedNote ? (text ? `${text}\n\n${skippedNote}` : skippedNote) : text;
 
   try {
-    const parsed = JSON.parse(rawText) as AiAnswerResult;
+    const parsed = JSON.parse(stripCodeFence(rawText)) as AiAnswerResult;
     const foundInDocuments =
       params.hasAnyDocuments && Boolean(parsed.foundInDocuments);
 
@@ -741,7 +488,7 @@ export async function askGeminiWithDocuments(params: {
       .map((c) => ({
         fileName: c.fileName,
         page: Math.max(1, Math.round(Number(c.page) || 1)),
-        quote: c.quote,
+        quote: c.quote || undefined,
       }));
 
     return {
@@ -754,6 +501,7 @@ export async function askGeminiWithDocuments(params: {
           : 'Môn học này chưa có tài liệu nào được tải lên.',
       citations: foundInDocuments ? citations : [],
       aiExplanation: withSkippedNote(parsed.aiExplanation || ''),
+      modelLabel,
     };
   } catch {
     return {
@@ -761,6 +509,7 @@ export async function askGeminiWithDocuments(params: {
       fromDocuments: 'Không thể tách định dạng trích dẫn tự động từ phản hồi.',
       citations: [],
       aiExplanation: withSkippedNote(rawText),
+      modelLabel,
     };
   }
 }

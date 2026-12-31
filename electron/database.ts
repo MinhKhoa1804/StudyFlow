@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import initSqlJs, { Database, SqlJsStatic } from 'sql.js';
 import type { AiAnswerResult, SearchableChunk } from './ai';
+import { AI_PROVIDER_IDS, AiProviderId, isAiProviderId } from './providers/types';
 import {
   ImportedDocumentData,
   getNodeModulePath,
@@ -23,6 +24,8 @@ export interface SubjectRecord {
 export interface NoteRecord {
   id: string;
   subjectId: string;
+  /** null = ghi chú chung của cả môn; có giá trị = ghi chú riêng của 1 tài liệu. */
+  documentId: string | null;
   title: string;
   content: string;
   createdAt: string;
@@ -44,6 +47,8 @@ export interface UpdateSubjectPayload {
 export interface UpdateNotePayload {
   title?: string;
   content?: string;
+  /** Chuyển ghi chú sang tài liệu khác (null = ra phần chung của cả môn). */
+  documentId?: string | null;
 }
 
 export interface DocumentRecord {
@@ -67,25 +72,52 @@ export interface StoredDocumentFile {
 export interface ChatMessageRecord {
   id: string;
   subjectId: string;
+  /** null = phiên hỏi đáp chung của cả môn; có giá trị = phiên riêng của 1 tài liệu. */
+  documentId: string | null;
   question: string;
   answer: AiAnswerResult;
   createdAt: string;
 }
 
+export type AnnotationKind = 'highlight' | 'underline' | 'marker' | 'pen' | 'note';
+
+/** Mọi tọa độ tính theo tỷ lệ của trang (0–1) nên phóng to / thu nhỏ vẫn đúng chỗ. */
+export interface AnnotationData {
+  rects?: { x: number; y: number; w: number; h: number }[];
+  points?: [number, number][];
+  width?: number;
+  text?: string;
+}
+
+/** Một đánh dấu người dùng vẽ trên tài liệu (tô màu, gạch chân, bút vẽ, giấy nhớ). */
+export interface AnnotationRecord {
+  id: string;
+  documentId: string;
+  page: number;
+  kind: AnnotationKind;
+  color: string;
+  data: AnnotationData;
+}
+
+type KeySource = 'saved' | 'env' | 'none';
+
 /** Cài đặt gửi sang giao diện — KHÔNG chứa API Key gốc, chỉ bản che. */
 export interface AppSettingsRecord {
-  hasApiKey: boolean;
-  maskedApiKey: string;
-  keySource: 'saved' | 'env' | 'none';
-  geminiModel: string;
+  aiProvider: AiProviderId;
+  providers: Record<
+    AiProviderId,
+    { hasApiKey: boolean; maskedApiKey: string; keySource: KeySource; model: string }
+  >;
   theme: 'light' | 'dark';
 }
 
 /** Trường nào bỏ trống (undefined) thì giữ nguyên giá trị cũ. */
 export interface SaveSettingsPayload {
-  geminiApiKey?: string;
+  /** Hãng AI đang dùng; apiKey / clearApiKey / model bên dưới là của hãng này. */
+  aiProvider?: AiProviderId;
+  apiKey?: string;
   clearApiKey?: boolean;
-  geminiModel?: string;
+  model?: string;
   theme?: 'light' | 'dark';
 }
 
@@ -221,7 +253,68 @@ function createSchema(): void {
       created_at TEXT NOT NULL,
       FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS annotations (
+      id TEXT PRIMARY KEY,
+      document_id TEXT NOT NULL,
+      page_number INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      color TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+    );
   `);
+}
+
+function hasColumn(table: string, column: string): boolean {
+  return queryAll<{ name: string }>(`PRAGMA table_info(${table})`).some(
+    (row) => row.name === column
+  );
+}
+
+/**
+ * Nâng cấp dữ liệu từ bản cũ (v0.3 trở về trước):
+ * - documents.sort_order: thứ tự tài liệu do người dùng kéo-thả.
+ * - notes / chat_messages.document_id: ghi chú & phiên hỏi AI riêng của từng tài liệu.
+ *   Dữ liệu cũ có document_id = NULL → nằm ở phần "Cả môn", không mất gì.
+ * Xóa tài liệu: ghi chú riêng chuyển về "Cả môn" (SET NULL), phiên hỏi AI xóa theo (CASCADE).
+ */
+function migrateSchema(): void {
+  const needsOrder = !hasColumn('documents', 'sort_order');
+  const needsNoteDoc = !hasColumn('notes', 'document_id');
+  const needsChatDoc = !hasColumn('chat_messages', 'document_id');
+  if (!needsOrder && !needsNoteDoc && !needsChatDoc) return;
+
+  // Giữ 1 bản sao dữ liệu trước khi nâng cấp, phòng khi có sự cố
+  const backupPath = `${dbFilePath}.truoc-v0.4`;
+  if (fs.existsSync(dbFilePath) && !fs.existsSync(backupPath)) {
+    fs.copyFileSync(dbFilePath, backupPath);
+  }
+
+  if (needsOrder) {
+    runExec(`ALTER TABLE documents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
+    // Giữ đúng thứ tự đang hiển thị ở bản cũ (mới thêm đứng trước)
+    runExec(
+      `UPDATE documents SET sort_order = (
+         SELECT COUNT(*) FROM documents other
+         WHERE other.subject_id = documents.subject_id
+           AND (other.created_at > documents.created_at
+             OR (other.created_at = documents.created_at AND other.rowid < documents.rowid))
+       )`
+    );
+  }
+  if (needsNoteDoc) {
+    runExec(
+      `ALTER TABLE notes ADD COLUMN document_id TEXT REFERENCES documents(id) ON DELETE SET NULL`
+    );
+  }
+  if (needsChatDoc) {
+    runExec(
+      `ALTER TABLE chat_messages ADD COLUMN document_id TEXT REFERENCES documents(id) ON DELETE CASCADE`
+    );
+  }
+  writeDatabaseFile();
 }
 
 function seedInitialDataIfNeeded(): void {
@@ -305,6 +398,7 @@ export async function initDatabase(): Promise<void> {
   }
 
   createSchema();
+  migrateSchema();
   seedInitialDataIfNeeded();
 }
 
@@ -425,6 +519,7 @@ export function listNotesBySubject(subjectId: string): NoteRecord[] {
     `SELECT
        id,
        subject_id AS subjectId,
+       document_id AS documentId,
        title,
        content,
        created_at AS createdAt,
@@ -439,23 +534,26 @@ export function listNotesBySubject(subjectId: string): NoteRecord[] {
 export function createNote(
   subjectId: string,
   title = 'Ghi chú mới',
-  content?: string
+  content?: string,
+  documentId: string | null = null
 ): NoteRecord {
+  assertDocumentInSubject(documentId, subjectId);
   const cleanTitle = (title ?? '').trim() || 'Ghi chú mới';
   const body = typeof content === 'string' ? content : `# ${cleanTitle}\n\n`;
   const id = crypto.randomUUID();
   const timestamp = nowIso();
 
   runExec(
-    `INSERT INTO notes (id, subject_id, title, content, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [id, subjectId, cleanTitle, body, timestamp, timestamp]
+    `INSERT INTO notes (id, subject_id, document_id, title, content, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [id, subjectId, documentId, cleanTitle, body, timestamp, timestamp]
   );
   persistDatabase();
 
   return {
     id,
     subjectId,
+    documentId,
     title: cleanTitle,
     content: body,
     createdAt: timestamp,
@@ -471,6 +569,7 @@ export function updateNote(
     `SELECT
        id,
        subject_id AS subjectId,
+       document_id AS documentId,
        title,
        content,
        created_at AS createdAt,
@@ -488,18 +587,22 @@ export function updateNote(
       : existing.title;
   const nextContent =
     payload.content !== undefined ? payload.content : existing.content;
+  const nextDocumentId =
+    payload.documentId !== undefined ? payload.documentId : existing.documentId;
+  assertDocumentInSubject(nextDocumentId, existing.subjectId);
   const timestamp = nowIso();
 
   runExec(
     `UPDATE notes
-     SET title = ?, content = ?, updated_at = ?
+     SET title = ?, content = ?, document_id = ?, updated_at = ?
      WHERE id = ?`,
-    [nextTitle, nextContent, timestamp, id]
+    [nextTitle, nextContent, nextDocumentId, timestamp, id]
   );
   persistDatabase();
 
   return {
     ...existing,
+    documentId: nextDocumentId,
     title: nextTitle,
     content: nextContent,
     updatedAt: timestamp,
@@ -508,6 +611,30 @@ export function updateNote(
 
 export function deleteNote(id: string): void {
   runExec(`DELETE FROM notes WHERE id = ?`, [id]);
+  persistDatabase();
+}
+
+/** Chặn gắn nhầm ghi chú / câu hỏi vào tài liệu của môn khác. */
+function assertDocumentInSubject(documentId: string | null, subjectId: string): void {
+  if (documentId === null) return;
+  const rows = queryAll<{ id: string }>(
+    `SELECT id FROM documents WHERE id = ? AND subject_id = ?`,
+    [documentId, subjectId]
+  );
+  if (rows.length === 0) {
+    throw new Error('Tài liệu này không còn trong môn học.');
+  }
+}
+
+/** Lưu thứ tự tài liệu sau khi người dùng kéo-thả (giống đổi chỗ các sheet Excel). */
+export function reorderDocuments(subjectId: string, orderedIds: string[]): void {
+  orderedIds.forEach((docId, index) => {
+    runExec(`UPDATE documents SET sort_order = ? WHERE id = ? AND subject_id = ?`, [
+      index,
+      docId,
+      subjectId,
+    ]);
+  });
   persistDatabase();
 }
 
@@ -531,7 +658,7 @@ export function listDocumentsBySubject(subjectId: string): DocumentRecord[] {
        d.created_at AS createdAt
      FROM documents d
      WHERE d.subject_id = ?
-     ORDER BY d.created_at DESC`,
+     ORDER BY d.sort_order ASC, d.created_at DESC`,
     [subjectId]
   );
 
@@ -552,8 +679,10 @@ export function insertDocument(
 ): DocumentRecord {
   const timestamp = nowIso();
   runExec(
-    `INSERT INTO documents (id, subject_id, name, ext, file_path, page_count, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    // Tài liệu mới đứng cuối, không chen vào thứ tự người dùng đã sắp
+    `INSERT INTO documents (id, subject_id, name, ext, file_path, page_count, created_at, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?,
+       (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE subject_id = ?))`,
     [
       imported.id,
       subjectId,
@@ -562,6 +691,7 @@ export function insertDocument(
       imported.filePath,
       imported.pageCount,
       timestamp,
+      subjectId,
     ]
   );
 
@@ -612,8 +742,56 @@ export function deleteDocument(docId: string): void {
   runExec(`DELETE FROM documents WHERE id = ?`, [docId]);
   flushDatabase();
   if (existing) {
-    removeStoredFile(existing.filePath);
+    removeStoredFile(existing);
   }
+}
+
+const ANNOTATION_KINDS = new Set<string>(['highlight', 'underline', 'marker', 'pen', 'note']);
+const MAX_ANNOTATION_JSON = 200_000;
+
+export function listAnnotations(documentId: string): AnnotationRecord[] {
+  return queryAll<Omit<AnnotationRecord, 'data'> & { dataJson: string }>(
+    `SELECT id, document_id AS documentId, page_number AS page, kind, color, data_json AS dataJson
+     FROM annotations
+     WHERE document_id = ?
+     ORDER BY created_at ASC, rowid ASC`,
+    [documentId]
+  ).flatMap(({ dataJson, ...row }) => {
+    try {
+      return [{ ...row, data: JSON.parse(dataJson) as AnnotationData }];
+    } catch {
+      return []; // 1 đánh dấu hỏng không được làm mất các đánh dấu còn lại
+    }
+  });
+}
+
+/** Thêm mới, hoặc sửa (nội dung giấy nhớ, màu) nếu id đã có. */
+export function saveAnnotation(item: AnnotationRecord): void {
+  const dataJson = JSON.stringify(item.data ?? {});
+  if (
+    !item.id ||
+    !ANNOTATION_KINDS.has(item.kind) ||
+    !Number.isInteger(item.page) ||
+    item.page < 1 ||
+    dataJson.length > MAX_ANNOTATION_JSON
+  ) {
+    throw new Error('Đánh dấu này không hợp lệ nên chưa lưu được.');
+  }
+  if (!getDocumentForRead(item.documentId)) {
+    throw new Error('Tài liệu này không còn trong môn học.');
+  }
+  runExec(
+    `INSERT INTO annotations (id, document_id, page_number, kind, color, data_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET color = excluded.color, data_json = excluded.data_json`,
+    [item.id, item.documentId, item.page, item.kind, String(item.color), dataJson, nowIso()]
+  );
+  persistDatabase();
+}
+
+export function deleteAnnotation(id: string): void {
+  runExec(`DELETE FROM annotations WHERE id = ?`, [id]);
+  persistDatabase();
 }
 
 /**
@@ -629,7 +807,11 @@ export function listTextPageNumbers(docId: string, minChars = 40): number[] {
   ).map((row) => Number(row.pageNumber));
 }
 
-export function listChunksBySubject(subjectId: string): SearchableChunk[] {
+/** documentId = null → lấy đoạn chữ của mọi tài liệu trong môn. */
+export function listChunksBySubject(
+  subjectId: string,
+  documentId: string | null = null
+): SearchableChunk[] {
   return queryAll<SearchableChunk>(
     `SELECT
        d.name AS documentName,
@@ -637,9 +819,9 @@ export function listChunksBySubject(subjectId: string): SearchableChunk[] {
        c.content AS content
      FROM document_chunks c
      INNER JOIN documents d ON d.id = c.document_id
-     WHERE c.subject_id = ?
-     ORDER BY d.created_at ASC, c.page_number ASC`,
-    [subjectId]
+     WHERE c.subject_id = ? AND (? IS NULL OR c.document_id = ?)
+     ORDER BY d.sort_order ASC, d.created_at DESC, c.page_number ASC`,
+    [subjectId, documentId, documentId]
   );
 }
 
@@ -671,111 +853,125 @@ function maskApiKey(key: string): string {
 
 /** Cài đặt an toàn để gửi sang giao diện (không lộ khóa API gốc). */
 export function getSettings(): AppSettingsRecord {
-  const full = getSettingsWithKey();
+  const meta = readMeta();
+  const providers = Object.fromEntries(
+    AI_PROVIDER_IDS.map((id) => {
+      const { apiKey, keySource } = readApiKey(id, meta);
+      return [
+        id,
+        {
+          hasApiKey: Boolean(apiKey),
+          maskedApiKey: maskApiKey(apiKey),
+          keySource,
+          model: readModel(id, meta),
+        },
+      ];
+    })
+  ) as AppSettingsRecord['providers'];
   return {
-    hasApiKey: Boolean(full.geminiApiKey),
-    maskedApiKey: maskApiKey(full.geminiApiKey),
-    keySource: full.keySource,
-    geminiModel: full.geminiModel,
-    theme: full.theme,
+    aiProvider: readProviderId(meta),
+    providers,
+    theme: meta.get('theme') === 'dark' ? 'dark' : 'light',
   };
 }
 
-/** Chỉ dùng trong tiến trình chính (gọi Gemini). */
-export function getSettingsWithKey(): {
-  geminiApiKey: string;
-  geminiModel: string;
-  theme: 'light' | 'dark';
-  keySource: 'saved' | 'env' | 'none';
+/** Chỉ dùng trong tiến trình chính (gọi AI) — khóa gốc không bao giờ gửi sang giao diện. */
+export function getAiConfigWithKey(providerId?: AiProviderId): {
+  provider: AiProviderId;
+  apiKey: string;
+  model: string;
 } {
-  const rows = queryAll<{ key: string; value: string }>(
-    `SELECT key, value FROM app_meta
-     WHERE key IN ('gemini_api_key', 'gemini_api_key_enc', 'gemini_model', 'theme')`
+  const meta = readMeta();
+  const provider = providerId ?? readProviderId(meta);
+  return { provider, apiKey: readApiKey(provider, meta).apiKey, model: readModel(provider, meta) };
+}
+
+function readMeta(): Map<string, string> {
+  return new Map(
+    queryAll<{ key: string; value: string }>(`SELECT key, value FROM app_meta`).map((r) => [
+      r.key,
+      r.value,
+    ])
   );
-  const map = new Map(rows.map((r) => [r.key, r.value]));
+}
 
-  let geminiApiKey = '';
-  let keySource: 'saved' | 'env' | 'none' = 'none';
+function writeMeta(key: string, value: string): void {
+  runExec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)`, [key, value]);
+}
 
-  const encrypted = map.get('gemini_api_key_enc');
+function readProviderId(meta: Map<string, string>): AiProviderId {
+  const saved = meta.get('ai_provider');
+  return isAiProviderId(saved) ? saved : 'gemini';
+}
+
+function readModel(provider: AiProviderId, meta: Map<string, string>): string {
+  const model = meta.get(`${provider}_model`)?.trim() || 'auto';
+  // Google đã ngừng Gemini 1.x / 2.x → chuyển sang tự chọn model mới
+  return provider === 'gemini' && /^gemini-[12](\.|-)/.test(model) ? 'auto' : model;
+}
+
+/** Khóa mã hóa lưu ở "<hãng>_api_key_enc"; bản chưa mã hóa ở "<hãng>_api_key" (chỉ khi Windows không hỗ trợ). */
+function readApiKey(
+  provider: AiProviderId,
+  meta: Map<string, string>
+): { apiKey: string; keySource: KeySource } {
+  const encrypted = meta.get(`${provider}_api_key_enc`);
   if (encrypted && safeStorage.isEncryptionAvailable()) {
     try {
-      geminiApiKey = safeStorage.decryptString(Buffer.from(encrypted, 'base64')).trim();
-      if (geminiApiKey) keySource = 'saved';
+      const apiKey = safeStorage.decryptString(Buffer.from(encrypted, 'base64')).trim();
+      if (apiKey) return { apiKey, keySource: 'saved' };
     } catch {
-      geminiApiKey = '';
+      // Khóa mã hóa bởi tài khoản Windows khác → coi như chưa có
     }
   }
 
-  if (!geminiApiKey) {
-    const legacyPlain = (map.get('gemini_api_key') ?? '').trim();
-    if (legacyPlain) {
-      geminiApiKey = legacyPlain;
-      keySource = 'saved';
-      // Tự động nâng cấp sang lưu mã hóa theo tài khoản Windows
-      if (safeStorage.isEncryptionAvailable()) {
-        const cipher = safeStorage.encryptString(legacyPlain).toString('base64');
-        runExec(
-          `INSERT OR REPLACE INTO app_meta (key, value) VALUES ('gemini_api_key_enc', ?)`,
-          [cipher]
-        );
-        runExec(`DELETE FROM app_meta WHERE key = 'gemini_api_key'`);
-        persistDatabase();
-      }
+  const plain = (meta.get(`${provider}_api_key`) ?? '').trim();
+  if (plain) {
+    // Tự động nâng cấp sang lưu mã hóa theo tài khoản Windows
+    if (safeStorage.isEncryptionAvailable()) {
+      storeApiKey(provider, plain);
+      persistDatabase();
     }
+    return { apiKey: plain, keySource: 'saved' };
   }
 
-  if (!geminiApiKey) {
-    const envKey = readEnvLocalApiKey();
-    if (envKey) {
-      geminiApiKey = envKey;
-      keySource = 'env';
-    }
+  const envKey = provider === 'gemini' ? readEnvLocalApiKey() : '';
+  return envKey ? { apiKey: envKey, keySource: 'env' } : { apiKey: '', keySource: 'none' };
+}
+
+function storeApiKey(provider: AiProviderId, apiKey: string): void {
+  if (safeStorage.isEncryptionAvailable()) {
+    writeMeta(
+      `${provider}_api_key_enc`,
+      safeStorage.encryptString(apiKey).toString('base64')
+    );
+    runExec(`DELETE FROM app_meta WHERE key = ?`, [`${provider}_api_key`]);
+  } else {
+    writeMeta(`${provider}_api_key`, apiKey);
   }
-
-  const theme = map.get('theme') === 'dark' ? 'dark' : 'light';
-
-  return {
-    geminiApiKey,
-    geminiModel: map.get('gemini_model') ?? 'auto',
-    theme,
-    keySource,
-  };
 }
 
 export function saveSettings(settings: SaveSettingsPayload): AppSettingsRecord {
-  const cleanKey = (settings.geminiApiKey ?? '').trim();
+  if (settings.aiProvider !== undefined && !isAiProviderId(settings.aiProvider)) {
+    throw new Error('Hãng AI này chưa được hỗ trợ.');
+  }
+  const provider = settings.aiProvider ?? readProviderId(readMeta());
+  const cleanKey = (settings.apiKey ?? '').trim();
 
   if (settings.clearApiKey) {
-    runExec(`DELETE FROM app_meta WHERE key IN ('gemini_api_key', 'gemini_api_key_enc')`);
+    runExec(`DELETE FROM app_meta WHERE key IN (?, ?)`, [
+      `${provider}_api_key`,
+      `${provider}_api_key_enc`,
+    ]);
   } else if (cleanKey) {
-    if (safeStorage.isEncryptionAvailable()) {
-      const cipher = safeStorage.encryptString(cleanKey).toString('base64');
-      runExec(
-        `INSERT OR REPLACE INTO app_meta (key, value) VALUES ('gemini_api_key_enc', ?)`,
-        [cipher]
-      );
-      runExec(`DELETE FROM app_meta WHERE key = 'gemini_api_key'`);
-    } else {
-      runExec(
-        `INSERT OR REPLACE INTO app_meta (key, value) VALUES ('gemini_api_key', ?)`,
-        [cleanKey]
-      );
-    }
+    storeApiKey(provider, cleanKey);
   }
-
-  if (settings.geminiModel !== undefined) {
-    runExec(
-      `INSERT OR REPLACE INTO app_meta (key, value) VALUES ('gemini_model', ?)`,
-      [settings.geminiModel.trim() || 'auto']
-    );
+  if (settings.aiProvider !== undefined) writeMeta('ai_provider', provider);
+  if (settings.model !== undefined) {
+    writeMeta(`${provider}_model`, settings.model.trim() || 'auto');
   }
-
   if (settings.theme === 'light' || settings.theme === 'dark') {
-    runExec(
-      `INSERT OR REPLACE INTO app_meta (key, value) VALUES ('theme', ?)`,
-      [settings.theme]
-    );
+    writeMeta('theme', settings.theme);
   }
 
   persistDatabase();
@@ -786,6 +982,7 @@ export function listChatMessages(subjectId: string): ChatMessageRecord[] {
   const rows = queryAll<{
     id: string;
     subjectId: string;
+    documentId: string | null;
     question: string;
     answerJson: string;
     createdAt: string;
@@ -793,6 +990,7 @@ export function listChatMessages(subjectId: string): ChatMessageRecord[] {
     `SELECT
        id,
        subject_id AS subjectId,
+       document_id AS documentId,
        question,
        answer_json AS answerJson,
        created_at AS createdAt
@@ -817,12 +1015,14 @@ export function listChatMessages(subjectId: string): ChatMessageRecord[] {
     return {
       id: row.id,
       subjectId: row.subjectId,
+      documentId: row.documentId,
       question: row.question,
       answer: {
         foundInDocuments: Boolean(answer.foundInDocuments),
         fromDocuments: answer.fromDocuments ?? '',
         citations: Array.isArray(answer.citations) ? answer.citations : [],
         aiExplanation: answer.aiExplanation ?? '',
+        modelLabel: answer.modelLabel,
       },
       createdAt: row.createdAt,
     };
@@ -832,27 +1032,35 @@ export function listChatMessages(subjectId: string): ChatMessageRecord[] {
 export function insertChatMessage(
   subjectId: string,
   question: string,
-  answer: AiAnswerResult
+  answer: AiAnswerResult,
+  documentId: string | null = null
 ): ChatMessageRecord {
+  // Tài liệu có thể vừa bị xóa trong lúc chờ AI trả lời
+  assertDocumentInSubject(documentId, subjectId);
   const id = crypto.randomUUID();
   const timestamp = nowIso();
   runExec(
-    `INSERT INTO chat_messages (id, subject_id, question, answer_json, created_at)
-     VALUES (?, ?, ?, ?, ?)`,
-    [id, subjectId, question, JSON.stringify(answer), timestamp]
+    `INSERT INTO chat_messages (id, subject_id, document_id, question, answer_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [id, subjectId, documentId, question, JSON.stringify(answer), timestamp]
   );
   persistDatabase();
 
   return {
     id,
     subjectId,
+    documentId,
     question,
     answer,
     createdAt: timestamp,
   };
 }
 
-export function clearChatMessages(subjectId: string): void {
-  runExec(`DELETE FROM chat_messages WHERE subject_id = ?`, [subjectId]);
+/** Chỉ xóa đúng phiên đang mở: của 1 tài liệu, hoặc phiên chung của cả môn (null). */
+export function clearChatMessages(subjectId: string, documentId: string | null): void {
+  runExec(`DELETE FROM chat_messages WHERE subject_id = ? AND document_id IS ?`, [
+    subjectId,
+    documentId,
+  ]);
   persistDatabase();
 }

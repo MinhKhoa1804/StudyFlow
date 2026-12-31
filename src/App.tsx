@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Coffee, X } from 'lucide-react';
 import { formatAnswerAsMarkdown } from './utils/formatAnswer';
 import { ConfirmDialog, ConfirmOptions } from './components/ConfirmDialog';
+import { ResizableSidebar } from './components/ResizableSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SubjectModal } from './components/SubjectModal';
@@ -18,13 +19,22 @@ import {
   ImportDocumentsResult,
   Note,
   SaveSettingsInput,
+  StudyScope,
   Subject,
   ThemeMode,
   UpdateNoteInput,
 } from './types/studyflow';
+import { AI_PROVIDER_INFO } from './utils/aiProviders';
+import { isPagedDoc } from './utils/docTypes';
+import { readStorage, useStoredFlag, writeStorage } from './utils/storage';
 
 const THEME_STORAGE_KEY = 'studyflow.theme';
 const LAST_SUBJECT_STORAGE_KEY = 'studyflow.lastSubjectId';
+const SCOPE_STORAGE_KEY = 'studyflow.studyScope';
+/** Tài liệu đang mở của từng môn → quay lại môn đó vẫn đúng tài liệu cũ. */
+const OPEN_DOC_KEY_PREFIX = 'studyflow.openDoc.';
+const SIDEBAR_OPEN_STORAGE_KEY = 'studyflow.sidebarOpen';
+const PANEL_DOCKED_STORAGE_KEY = 'studyflow.studyPanelDocked';
 
 type ToastTone = 'info' | 'success' | 'error';
 
@@ -35,33 +45,33 @@ function cleanErrorMessage(err: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
-function readStorage(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStorage(key: string, value: string | null): void {
-  try {
-    if (value === null) window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
+/** Mỗi tài liệu 1 phiên ghi chú / hỏi AI riêng; docId = null là phiên chung của cả môn. */
+function makeSessionKey(subjectId: string | null, docId: string | null): string {
+  return `${subjectId ?? ''}|${docId ?? 'subject'}`;
 }
 
 function normalizeName(name: string): string {
   return name.trim().toLowerCase().normalize('NFC');
 }
 
+const EMPTY_PROVIDER = {
+  hasApiKey: false,
+  maskedApiKey: '',
+  keySource: 'none',
+  model: 'auto',
+} as const;
+
 export function App() {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [activeSubjectId, setActiveSubjectId] = useState<string | null>(null);
 
   const [notes, setNotes] = useState<Note[]>([]);
-  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  /** Ghi chú đang mở của từng phiên (mã phiên → id ghi chú). */
+  const [openNotes, setOpenNotes] = useState<Record<string, string>>({});
+  const [scopeChoice, setScopeChoice] = useState<StudyScope>(() =>
+    readStorage(SCOPE_STORAGE_KEY) === 'subject' ? 'subject' : 'document'
+  );
+  const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(false);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
@@ -69,16 +79,25 @@ export function App() {
   const [jumpRequest, setJumpRequest] = useState<DocJumpRequest | null>(null);
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [askingSubjectId, setAskingSubjectId] = useState<string | null>(null);
+  /** Các phiên đang chờ AI trả lời (có thể hỏi ở nhiều tài liệu cùng lúc). */
+  const [askingSessions, setAskingSessions] = useState<ReadonlySet<string>>(() => new Set());
 
   const [settings, setSettings] = useState<AppSettings>(() => ({
-    hasApiKey: false,
-    maskedApiKey: '',
-    keySource: 'none',
-    geminiModel: 'auto',
+    aiProvider: 'gemini',
+    providers: {
+      gemini: EMPTY_PROVIDER,
+      claude: EMPTY_PROVIDER,
+      openai: EMPTY_PROVIDER,
+      openrouter: EMPTY_PROVIDER,
+    },
     theme: readStorage(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light',
   }));
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const aiProviderName = AI_PROVIDER_INFO[settings.aiProvider].name;
+  const { hasApiKey } = settings.providers[settings.aiProvider];
+
+  const [isSidebarOpen, setIsSidebarOpen] = useStoredFlag(SIDEBAR_OPEN_STORAGE_KEY, true);
+  const [isPanelDocked, setIsPanelDocked] = useStoredFlag(PANEL_DOCKED_STORAGE_KEY, true);
 
   const [isLoading, setIsLoading] = useState(true);
   const [isSubjectModalOpen, setIsSubjectModalOpen] = useState(false);
@@ -97,11 +116,50 @@ export function App() {
   const workspaceRequestRef = useRef(0);
 
   const activeSubject = subjects.find((item) => item.id === activeSubjectId) ?? null;
-  const isAskingAi = askingSubjectId !== null && askingSubjectId === activeSubjectId;
+
+  const activeDoc = documents.find((d) => d.id === activeDocId) ?? documents[0] ?? null;
+  // Môn chưa có tài liệu → chỉ có phần chung của cả môn
+  const scope: StudyScope = activeDoc ? scopeChoice : 'subject';
+  const sessionDocId = scope === 'document' && activeDoc ? activeDoc.id : null;
+  const sessionKey = makeSessionKey(activeSubjectId, sessionDocId);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+
+  const sessionNotes = useMemo(
+    () => notes.filter((n) => n.documentId === sessionDocId),
+    [notes, sessionDocId]
+  );
+  const sessionChats = useMemo(
+    () => chatMessages.filter((m) => m.documentId === sessionDocId),
+    [chatMessages, sessionDocId]
+  );
+  const openDocId = activeDoc?.id ?? null;
+  const scopeCounts = useMemo(
+    () => ({
+      docNotes: notes.filter((n) => openDocId !== null && n.documentId === openDocId).length,
+      subjectNotes: notes.filter((n) => n.documentId === null).length,
+      docChats: chatMessages.filter((m) => openDocId !== null && m.documentId === openDocId).length,
+      subjectChats: chatMessages.filter((m) => m.documentId === null).length,
+    }),
+    [notes, chatMessages, openDocId]
+  );
+  const activeNote =
+    sessionNotes.find((n) => n.id === openNotes[sessionKey]) ?? sessionNotes[0] ?? null;
+  const isAskingAi = askingSessions.has(sessionKey);
+
+  const openNote = (noteId: string, key = sessionKey) =>
+    setOpenNotes((prev) => ({ ...prev, [key]: noteId }));
+
+  const handleChangeScope = useCallback((next: StudyScope) => {
+    setScopeChoice(next);
+    writeStorage(SCOPE_STORAGE_KEY, next);
+  }, []);
 
   const notify = useCallback((text: string, tone: ToastTone = 'info') => {
     setToast({ text, tone, id: Date.now() });
   }, []);
+
+  const handleError = useCallback((text: string) => notify(text, 'error'), [notify]);
 
   const askConfirm = useCallback(
     (options: ConfirmOptions) =>
@@ -131,9 +189,15 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Phím tắt chung: Ctrl + , mở Cài đặt
+  // Phím tắt chung: Ctrl + , mở Cài đặt · Alt + 1 / Alt + 2 ẩn hiện 2 thanh bên
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === '1' || e.key === '2')) {
+        e.preventDefault();
+        if (e.key === '1') setIsSidebarOpen(!isSidebarOpen);
+        else setIsPanelDocked(!isPanelDocked);
+        return;
+      }
       if (e.ctrlKey && e.key === ',') {
         e.preventDefault();
         setIsSettingsOpen(true);
@@ -141,30 +205,38 @@ export function App() {
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, []);
+  }, [isSidebarOpen, isPanelDocked, setIsSidebarOpen, setIsPanelDocked]);
 
-  const loadSubjectWorkspace = useCallback(async (subjectId: string) => {
+  /** Mở một môn: dọn dữ liệu môn cũ, tải môn mới rồi mở lại đúng tài liệu lần trước. */
+  const openSubject = useCallback(async (subjectId: string) => {
     if (!window.studyflow) return;
     const requestId = ++workspaceRequestRef.current;
-    const [loadedNotes, loadedDocs, loadedChat] = await Promise.all([
-      window.studyflow.notes.listBySubject(subjectId),
-      window.studyflow.documents.listBySubject(subjectId),
-      window.studyflow.ai.listChat(subjectId),
-    ]);
-    // Người dùng đã bấm sang môn khác trong lúc đang tải → bỏ kết quả cũ
-    if (requestId !== workspaceRequestRef.current) return;
+    setActiveSubjectId(subjectId);
+    setIsLoadingWorkspace(true);
+    setNotes([]);
+    setDocuments([]);
+    setChatMessages([]);
+    setActiveDocId(null);
+    setJumpRequest(null);
+    try {
+      const [loadedNotes, loadedDocs, loadedChat] = await Promise.all([
+        window.studyflow.notes.listBySubject(subjectId),
+        window.studyflow.documents.listBySubject(subjectId),
+        window.studyflow.ai.listChat(subjectId),
+      ]);
+      // Người dùng đã bấm sang môn khác trong lúc đang tải → bỏ kết quả cũ
+      if (requestId !== workspaceRequestRef.current) return;
 
-    setNotes(loadedNotes);
-    setActiveNoteId((prevId) =>
-      prevId && loadedNotes.some((n) => n.id === prevId) ? prevId : loadedNotes[0]?.id ?? null
-    );
-
-    setDocuments(loadedDocs);
-    setActiveDocId((prevId) =>
-      prevId && loadedDocs.some((d) => d.id === prevId) ? prevId : loadedDocs[0]?.id ?? null
-    );
-
-    setChatMessages(loadedChat);
+      const lastDocId = readStorage(OPEN_DOC_KEY_PREFIX + subjectId);
+      setNotes(loadedNotes);
+      setDocuments(loadedDocs);
+      setActiveDocId(
+        (loadedDocs.find((d) => d.id === lastDocId) ?? loadedDocs[0])?.id ?? null
+      );
+      setChatMessages(loadedChat);
+    } finally {
+      if (requestId === workspaceRequestRef.current) setIsLoadingWorkspace(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -193,10 +265,7 @@ export function App() {
           (lastId && loadedSubjects.some((s) => s.id === lastId) ? lastId : null) ??
           loadedSubjects[0]?.id ??
           null;
-        setActiveSubjectId(startId);
-        if (startId) {
-          await loadSubjectWorkspace(startId);
-        }
+        if (startId) await openSubject(startId);
       } catch (err) {
         if (isMounted) {
           notify(cleanErrorMessage(err, 'Có lỗi khi tải dữ liệu đã lưu.'), 'error');
@@ -210,20 +279,23 @@ export function App() {
     return () => {
       isMounted = false;
     };
-  }, [loadSubjectWorkspace, notify]);
+  }, [openSubject, notify]);
 
   useEffect(() => {
     if (activeSubjectId) writeStorage(LAST_SUBJECT_STORAGE_KEY, activeSubjectId);
   }, [activeSubjectId]);
 
+  // Ghi nhớ tài liệu đang mở của môn này (activeDocId được xóa trước khi đổi môn nên không ghi nhầm)
+  useEffect(() => {
+    if (activeSubjectId && activeDocId) {
+      writeStorage(OPEN_DOC_KEY_PREFIX + activeSubjectId, activeDocId);
+    }
+  }, [activeSubjectId, activeDocId]);
+
   const handleSelectSubject = async (subjectId: string) => {
     if (subjectId === activeSubjectId) return;
-    setActiveSubjectId(subjectId);
-    setActiveNoteId(null);
-    setActiveDocId(null);
-    setJumpRequest(null);
     try {
-      await loadSubjectWorkspace(subjectId);
+      await openSubject(subjectId);
     } catch (err) {
       notify(cleanErrorMessage(err, 'Không mở được môn học này.'), 'error');
     }
@@ -257,10 +329,7 @@ export function App() {
 
     const created = await window.studyflow.subjects.create(values);
     setSubjects((prev) => [...prev, created]);
-    setActiveSubjectId(created.id);
-    setActiveNoteId(null);
-    setActiveDocId(null);
-    await loadSubjectWorkspace(created.id);
+    await openSubject(created.id);
     notify(`Đã tạo môn "${created.name}". Hãy thêm tài liệu để bắt đầu học!`, 'success');
   };
 
@@ -283,15 +352,15 @@ export function App() {
     }
     const remaining = subjects.filter((item) => item.id !== subject.id);
     setSubjects(remaining);
+    writeStorage(OPEN_DOC_KEY_PREFIX + subject.id, null);
 
     if (activeSubjectId === subject.id) {
       const nextId = remaining[0]?.id ?? null;
-      setActiveSubjectId(nextId);
-      setActiveNoteId(null);
-      setActiveDocId(null);
       if (nextId) {
-        await loadSubjectWorkspace(nextId);
+        await openSubject(nextId);
       } else {
+        setActiveSubjectId(null);
+        setActiveDocId(null);
         writeStorage(LAST_SUBJECT_STORAGE_KEY, null);
         setNotes([]);
         setDocuments([]);
@@ -303,14 +372,20 @@ export function App() {
 
   const handleCreateNote = async () => {
     if (!window.studyflow || !activeSubjectId) return;
+    const key = sessionKey;
     // Đặt tên không trùng với ghi chú đã có
-    const usedTitles = new Set(notes.map((n) => n.title));
-    let index = notes.length + 1;
+    const usedTitles = new Set(sessionNotes.map((n) => n.title));
+    let index = sessionNotes.length + 1;
     while (usedTitles.has(`Ghi chú ${index}`)) index += 1;
     try {
-      const created = await window.studyflow.notes.create(activeSubjectId, `Ghi chú ${index}`);
+      const created = await window.studyflow.notes.create(
+        activeSubjectId,
+        `Ghi chú ${index}`,
+        undefined,
+        sessionDocId
+      );
       setNotes((prev) => [...prev, created]);
-      setActiveNoteId(created.id);
+      openNote(created.id, key);
     } catch (err) {
       notify(cleanErrorMessage(err, 'Không tạo được ghi chú mới.'), 'error');
     }
@@ -340,17 +415,31 @@ export function App() {
       notify(cleanErrorMessage(err, 'Không xóa được ghi chú.'), 'error');
       return;
     }
-    const remaining = notes.filter((n) => n.id !== note.id);
-    setNotes(remaining);
-    if (activeNoteId === note.id || !remaining.some((n) => n.id === activeNoteId)) {
-      setActiveNoteId(remaining[0]?.id ?? null);
+    setNotes((prev) => prev.filter((n) => n.id !== note.id));
+  };
+
+  /** Chuyển ghi chú: từ "Cả môn" vào tài liệu đang mở, hoặc ngược lại. */
+  const handleMoveNote = async (note: Note) => {
+    if (!activeDoc) return;
+    const targetDocId = note.documentId === null ? activeDoc.id : null;
+    try {
+      await handleUpdateNote(note.id, { documentId: targetDocId });
+      openNote(note.id, makeSessionKey(note.subjectId, targetDocId));
+      notify(
+        targetDocId === null
+          ? `Đã chuyển "${note.title}" ra phần Cả môn.`
+          : `Đã chuyển "${note.title}" vào tài liệu "${activeDoc.name}".`,
+        'success'
+      );
+    } catch (err) {
+      notify(cleanErrorMessage(err, 'Không chuyển được ghi chú.'), 'error');
     }
   };
 
   /** Hiển thị kết quả nhập file: thành công bao nhiêu, file nào lỗi và vì sao. */
   const applyImportResult = (subjectId: string, result: ImportDocumentsResult) => {
     if (activeSubjectIdRef.current === subjectId && result.imported.length > 0) {
-      setDocuments((prev) => [...result.imported, ...prev]);
+      setDocuments((prev) => [...prev, ...result.imported]);
       setActiveDocId(result.imported[0].id);
     }
     const okCount = result.imported.length;
@@ -399,11 +488,36 @@ export function App() {
     }
   };
 
+  /** Đổi thứ tự ngay trên màn hình rồi mới lưu; lưu lỗi thì trả về như cũ. */
+  const handleReorderDocs = async (orderedIds: string[]) => {
+    if (!window.studyflow || !activeSubjectId) return;
+    const subjectId = activeSubjectId;
+    const previous = documents;
+    const rank = new Map(orderedIds.map((id, index) => [id, index]));
+    setDocuments((prev) =>
+      [...prev].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity))
+    );
+    try {
+      await window.studyflow.documents.reorder(subjectId, orderedIds);
+    } catch (err) {
+      if (activeSubjectIdRef.current === subjectId) setDocuments(previous);
+      notify(cleanErrorMessage(err, 'Không lưu được thứ tự tài liệu.'), 'error');
+    }
+  };
+
   const handleDeleteDoc = async (doc: DocumentItem) => {
     if (!window.studyflow) return;
+    const noteCount = notes.filter((n) => n.documentId === doc.id).length;
+    const chatCount = chatMessages.filter((m) => m.documentId === doc.id).length;
     const confirmed = await askConfirm({
       title: `Xóa tài liệu "${doc.name}"?`,
-      message: 'File sẽ bị gỡ khỏi môn học này (file gốc trên máy bạn vẫn còn nguyên).',
+      message: [
+        'File sẽ bị gỡ khỏi môn học này (file gốc trên máy bạn vẫn còn nguyên).',
+        noteCount > 0 ? `${noteCount} ghi chú riêng của tài liệu sẽ được giữ lại ở phần Cả môn.` : '',
+        chatCount > 0 ? `${chatCount} câu hỏi AI riêng của tài liệu sẽ bị xóa.` : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
       confirmLabel: 'Xóa tài liệu',
       danger: true,
     });
@@ -415,10 +529,13 @@ export function App() {
       notify(cleanErrorMessage(err, 'Không xóa được tài liệu.'), 'error');
       return;
     }
+    const index = documents.findIndex((d) => d.id === doc.id);
     const remaining = documents.filter((d) => d.id !== doc.id);
     setDocuments(remaining);
+    setNotes((prev) => prev.map((n) => (n.documentId === doc.id ? { ...n, documentId: null } : n)));
+    setChatMessages((prev) => prev.filter((m) => m.documentId !== doc.id));
     if (activeDocId === doc.id || !remaining.some((d) => d.id === activeDocId)) {
-      setActiveDocId(remaining[0]?.id ?? null);
+      setActiveDocId(remaining[Math.min(index, remaining.length - 1)]?.id ?? null);
     }
     notify(`Đã xóa tài liệu "${doc.name}".`);
   };
@@ -431,15 +548,17 @@ export function App() {
     []
   );
 
-  const handleSaveSettings = async (next: SaveSettingsInput) => {
+  const handleSaveSettings = async (changes: SaveSettingsInput[]) => {
     if (!window.studyflow) return;
     try {
-      const saved = await window.studyflow.settings.save(next);
-      setSettings(saved);
-      if (next.clearApiKey) {
-        notify('Đã xóa Gemini API Key khỏi máy.');
-      } else if (next.geminiApiKey) {
-        notify('Đã lưu an toàn Gemini API Key!', 'success');
+      for (const change of changes) {
+        setSettings(await window.studyflow.settings.save(change));
+      }
+      const cleared = changes.find((c) => c.clearApiKey)?.aiProvider;
+      if (cleared) {
+        notify(`Đã xóa API Key của ${AI_PROVIDER_INFO[cleared].name} khỏi máy.`);
+      } else if (changes.some((c) => c.apiKey)) {
+        notify('Đã lưu an toàn API Key!', 'success');
       } else {
         notify('Đã cập nhật cài đặt.', 'success');
       }
@@ -477,17 +596,34 @@ export function App() {
   const handleAskAi = async (question: string) => {
     if (!window.studyflow || !activeSubjectId) return;
     const subjectId = activeSubjectId;
-    setAskingSubjectId(subjectId);
+    const docId = sessionDocId;
+    const key = sessionKey;
+    const subjectName = activeSubject?.name ?? 'trước';
+    const place = docId
+      ? `tài liệu "${activeDoc?.name ?? ''}" (môn ${subjectName})`
+      : `môn "${subjectName}"`;
+    setAskingSessions((prev) => new Set(prev).add(key));
     try {
-      const created = await window.studyflow.ai.ask(subjectId, question);
+      const created = await window.studyflow.ai.ask(subjectId, question, docId);
       if (activeSubjectIdRef.current === subjectId) {
-        setChatMessages((prev) => [...prev, created]);
-      } else {
-        const subjectName = subjects.find((s) => s.id === subjectId)?.name ?? 'trước';
-        notify(`AI đã trả lời câu hỏi của môn "${subjectName}" — mở lại môn đó để xem.`, 'success');
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === created.id) ? prev : [...prev, created]
+        );
       }
+      if (sessionKeyRef.current !== key) {
+        notify(`AI đã trả lời câu hỏi của ${place} — mở lại để xem.`, 'success');
+      }
+    } catch (err) {
+      if (sessionKeyRef.current !== key) {
+        notify(`AI chưa trả lời được câu hỏi của ${place}: ${cleanErrorMessage(err, 'có lỗi.')}`, 'error');
+      }
+      throw err;
     } finally {
-      setAskingSubjectId((current) => (current === subjectId ? null : current));
+      setAskingSessions((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -495,14 +631,16 @@ export function App() {
     if (!window.studyflow || !activeSubjectId) return;
     const confirmed = await askConfirm({
       title: 'Xóa lịch sử hỏi đáp?',
-      message: 'Toàn bộ câu hỏi và câu trả lời AI của môn học này sẽ bị xóa.',
+      message: sessionDocId
+        ? `Các câu hỏi và câu trả lời AI riêng của tài liệu "${activeDoc?.name ?? ''}" sẽ bị xóa. Phiên của tài liệu khác không bị ảnh hưởng.`
+        : 'Các câu hỏi và câu trả lời AI chung của cả môn sẽ bị xóa. Phiên riêng của từng tài liệu không bị ảnh hưởng.',
       confirmLabel: 'Xóa lịch sử',
       danger: true,
     });
     if (!confirmed) return;
     try {
-      await window.studyflow.ai.clearChat(activeSubjectId);
-      setChatMessages([]);
+      await window.studyflow.ai.clearChat(activeSubjectId, sessionDocId);
+      setChatMessages((prev) => prev.filter((m) => m.documentId !== sessionDocId));
     } catch (err) {
       notify(cleanErrorMessage(err, 'Không xóa được lịch sử.'), 'error');
     }
@@ -522,7 +660,7 @@ export function App() {
     }
     setActiveDocId(doc.id);
     setJumpRequest({ docId: doc.id, page: citation.page, nonce: Date.now() });
-    if (doc.ext !== '.pdf') {
+    if (!isPagedDoc(doc.ext)) {
       notify(`Đã mở "${doc.name}".`);
     }
   };
@@ -531,16 +669,18 @@ export function App() {
   const handleSaveAnswerToNote = async (message: ChatMessage) => {
     if (!window.studyflow || !activeSubjectId) return;
     const block = formatAnswerAsMarkdown(message);
-    const target = notes.find((n) => n.id === activeNoteId) ?? notes[0] ?? null;
+    const key = sessionKey;
+    const target = activeNote;
     try {
       if (!target) {
         const created = await window.studyflow.notes.create(
           activeSubjectId,
           'Ghi chú từ AI',
-          `# Ghi chú từ AI\n\n${block}\n`
+          `# Ghi chú từ AI\n\n${block}\n`,
+          sessionDocId
         );
         setNotes((prev) => [...prev, created]);
-        setActiveNoteId(created.id);
+        openNote(created.id, key);
         notify('Đã tạo ghi chú mới "Ghi chú từ AI".', 'success');
         return;
       }
@@ -573,8 +713,13 @@ export function App() {
     <div className="app-shell">
       <TopBar
         activeSubject={activeSubject}
-        hasApiKey={settings.hasApiKey}
+        aiProviderName={aiProviderName}
+        hasApiKey={hasApiKey}
         theme={settings.theme}
+        isSidebarOpen={isSidebarOpen}
+        isStudyPanelDocked={isPanelDocked}
+        onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+        onToggleStudyPanel={() => setIsPanelDocked(!isPanelDocked)}
         onToggleTheme={() => void handleToggleTheme()}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onPomodoroComplete={handlePomodoroComplete}
@@ -598,35 +743,47 @@ export function App() {
       )}
 
       <div className="app-body">
-        <Sidebar
-          subjects={subjects}
-          activeSubjectId={activeSubjectId}
-          onSelectSubject={(id) => void handleSelectSubject(id)}
-          onOpenCreateSubject={handleOpenCreateSubject}
-          onOpenEditSubject={handleOpenEditSubject}
-          onDeleteSubject={(subject) => void handleDeleteSubject(subject)}
-          onOpenDataFolder={() => void handleOpenDataFolder()}
-        />
+        <ResizableSidebar isOpen={isSidebarOpen} onOpenChange={setIsSidebarOpen}>
+          <Sidebar
+            subjects={subjects}
+            activeSubjectId={activeSubjectId}
+            onSelectSubject={(id) => void handleSelectSubject(id)}
+            onOpenCreateSubject={handleOpenCreateSubject}
+            onOpenEditSubject={handleOpenEditSubject}
+            onDeleteSubject={(subject) => void handleDeleteSubject(subject)}
+            onOpenDataFolder={() => void handleOpenDataFolder()}
+          />
+        </ResizableSidebar>
 
         <WorkspaceShell
           subject={activeSubject}
-          notes={notes}
-          activeNoteId={activeNoteId}
+          isLoadingWorkspace={isLoadingWorkspace}
+          isStudyPanelDocked={isPanelDocked}
+          onStudyPanelDockedChange={setIsPanelDocked}
+          scope={scope}
+          sessionKey={sessionKey}
+          scopeCounts={scopeCounts}
+          onChangeScope={handleChangeScope}
+          notes={sessionNotes}
+          activeNoteId={activeNote?.id ?? null}
           documents={documents}
           activeDocId={activeDocId}
           isImportingDocs={isImportingDocs}
           jumpRequest={jumpRequest}
-          chatMessages={chatMessages}
+          chatMessages={sessionChats}
           isAskingAi={isAskingAi}
-          hasApiKey={settings.hasApiKey}
-          onSelectNote={setActiveNoteId}
+          aiProviderName={aiProviderName}
+          hasApiKey={hasApiKey}
+          onSelectNote={(noteId) => openNote(noteId)}
           onCreateNote={handleCreateNote}
           onUpdateNote={handleUpdateNote}
           onDeleteNote={handleDeleteNote}
+          onMoveNote={handleMoveNote}
           onSelectDoc={setActiveDocId}
           onImportDocs={handleImportDocs}
           onImportPaths={handleImportPaths}
           onDeleteDoc={handleDeleteDoc}
+          onReorderDocs={(ids) => void handleReorderDocs(ids)}
           onReadDocContent={handleReadDocContent}
           onAskAi={handleAskAi}
           onClearChat={handleClearChat}
@@ -635,6 +792,7 @@ export function App() {
           onOpenCitation={handleOpenCitation}
           onSaveAnswerToNote={handleSaveAnswerToNote}
           onNotify={notify}
+          onError={handleError}
         />
       </div>
 

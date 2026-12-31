@@ -1,5 +1,6 @@
 import {
   KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
   useCallback,
   useEffect,
   useRef,
@@ -12,8 +13,10 @@ import {
   Check,
   Code,
   Eye,
+  FileInput,
   Heading2,
   Italic,
+  Library,
   List,
   ListChecks,
   NotebookPen,
@@ -22,10 +25,17 @@ import {
   Quote,
   Trash2,
 } from 'lucide-react';
-import { Note, UpdateNoteInput } from '../types/studyflow';
+import { Note, StudyScope, UpdateNoteInput } from '../types/studyflow';
 
 interface MarkdownNotesPanelProps {
   subjectId: string;
+  scope: StudyScope;
+  /** Công tắc "tài liệu này / cả môn" (không có khi môn chưa có tài liệu). */
+  scopeSwitch: ReactNode;
+  hasActiveDoc: boolean;
+  subjectNoteCount: number;
+  onShowSubjectNotes: () => void;
+  onMoveNote: (note: Note) => Promise<void>;
   notes: Note[];
   activeNoteId: string | null;
   onSelectNote: (noteId: string) => void;
@@ -67,6 +77,12 @@ function loadViewMode(): ViewMode {
 
 export function MarkdownNotesPanel({
   subjectId,
+  scope,
+  scopeSwitch,
+  hasActiveDoc,
+  subjectNoteCount,
+  onShowSubjectNotes,
+  onMoveNote,
   notes,
   activeNoteId,
   onSelectNote,
@@ -279,78 +295,92 @@ export function MarkdownNotesPanel({
   const wordCount = content.trim() ? content.trim().split(/\s+/).length : 0;
 
   return (
-    <section className="panel">
-      <div className="panel-header">
-        <div className="panel-title">
-          <NotebookPen size={16} />
-          <span>Ghi chú</span>
-        </div>
-
-        <div className="note-header-controls">
-          <span className={`save-pill is-${saveStatus}`} title="Ghi chú tự lưu sau khi bạn ngừng gõ nửa giây">
-            <Check size={12} />
-            {saveStatus === 'saving'
-              ? 'Đang lưu...'
-              : saveStatus === 'dirty'
-                ? 'Chờ lưu...'
-                : saveStatus === 'error'
-                  ? 'Lưu lỗi, đang thử lại'
-                  : 'Đã lưu tự động'}
-          </span>
-
-          <div className="segmented-toggle" role="tablist" aria-label="Chế độ xem ghi chú">
-            <button
-              type="button"
-              className={`seg-btn ${mode === 'edit' ? 'is-active' : ''}`}
-              onClick={() => setMode('edit')}
-            >
-              <PenLine size={13} />
-              <span>Viết</span>
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${mode === 'preview' ? 'is-active' : ''}`}
-              onClick={() => {
-                void flushPendingSave();
-                setMode('preview');
-              }}
-            >
-              <Eye size={13} />
-              <span>Xem đẹp</span>
-            </button>
+    <>
+      <div className="panel-header is-wrapping">
+        {scopeSwitch ?? (
+          <div className="panel-title">
+            <NotebookPen size={16} />
+            <span>Ghi chú</span>
           </div>
-        </div>
+        )}
+
+        {activeNote && (
+          <div className="note-header-controls">
+            <span className={`save-pill is-${saveStatus}`} title="Ghi chú tự lưu sau khi bạn ngừng gõ nửa giây">
+              <Check size={12} />
+              {saveStatus === 'saving'
+                ? 'Đang lưu...'
+                : saveStatus === 'dirty'
+                  ? 'Chờ lưu...'
+                  : saveStatus === 'error'
+                    ? 'Lưu lỗi, đang thử lại'
+                    : 'Đã lưu'}
+            </span>
+
+            <div className="segmented-toggle" role="tablist" aria-label="Chế độ xem ghi chú">
+              <button
+                type="button"
+                className={`seg-btn ${mode === 'edit' ? 'is-active' : ''}`}
+                onClick={() => setMode('edit')}
+              >
+                <PenLine size={13} />
+                <span>Viết</span>
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${mode === 'preview' ? 'is-active' : ''}`}
+                onClick={() => {
+                  void flushPendingSave();
+                  setMode('preview');
+                }}
+              >
+                <Eye size={13} />
+                <span>Xem đẹp</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="notes-tabbar">
-        <div className="notes-tabs-scroll">
-          {notes.map((note) => (
-            <button
-              key={note.id}
-              type="button"
-              className={`note-tab ${activeNote?.id === note.id ? 'is-active' : ''}`}
-              onClick={() => void handleSwitchNote(note.id)}
-              title={note.title}
-            >
-              {note.id === activeNote?.id ? title || note.title : note.title}
-            </button>
-          ))}
-        </div>
+      {activeNote && (
+        <div className="notes-tabbar">
+          <div className="notes-tabs-scroll">
+            {notes.map((note) => (
+              <button
+                key={note.id}
+                type="button"
+                className={`note-tab ${activeNote?.id === note.id ? 'is-active' : ''}`}
+                onClick={() => void handleSwitchNote(note.id)}
+                title={note.title}
+              >
+                {note.id === activeNote?.id ? title || note.title : note.title}
+              </button>
+            ))}
+          </div>
 
-        <button
-          type="button"
-          className="add-note-btn"
-          onClick={() => void handleCreate()}
-          title="Tạo ghi chú mới trong môn này"
-        >
-          <Plus size={14} />
-          <span>Ghi chú mới</span>
-        </button>
-      </div>
+          <button
+            type="button"
+            className="add-note-btn"
+            onClick={() => void handleCreate()}
+            title={
+              scope === 'document'
+                ? 'Tạo ghi chú mới riêng cho tài liệu đang mở'
+                : 'Tạo ghi chú mới chung cho cả môn'
+            }
+          >
+            <Plus size={14} />
+            <span>Ghi chú mới</span>
+          </button>
+        </div>
+      )}
 
       {!activeNote ? (
         <div className="panel-body empty-state">
-          <p>Môn học này chưa có ghi chú nào.</p>
+          <p>
+            {scope === 'document'
+              ? 'Tài liệu này chưa có ghi chú riêng.'
+              : 'Môn học này chưa có ghi chú chung nào.'}
+          </p>
           <button
             type="button"
             className="primary-btn"
@@ -358,6 +388,12 @@ export function MarkdownNotesPanel({
           >
             + Tạo ghi chú đầu tiên
           </button>
+          {scope === 'document' && subjectNoteCount > 0 && (
+            <button type="button" className="mini-text-btn" onClick={onShowSubjectNotes}>
+              <Library size={13} />
+              <span>Xem {subjectNoteCount} ghi chú chung của cả môn</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="note-editor-shell">
@@ -370,6 +406,23 @@ export function MarkdownNotesPanel({
               placeholder="Tiêu đề ghi chú..."
               maxLength={100}
             />
+            {hasActiveDoc && (
+              <button
+                type="button"
+                className="row-icon-btn"
+                title={
+                  scope === 'document'
+                    ? 'Chuyển ghi chú này ra phần chung của cả môn'
+                    : 'Chuyển ghi chú này vào tài liệu đang mở'
+                }
+                aria-label={
+                  scope === 'document' ? 'Chuyển ra cả môn' : 'Chuyển vào tài liệu đang mở'
+                }
+                onClick={() => void flushPendingSave().then(() => onMoveNote(activeNote))}
+              >
+                {scope === 'document' ? <Library size={14} /> : <FileInput size={14} />}
+              </button>
+            )}
             <button
               type="button"
               className="row-icon-btn is-danger"
@@ -427,6 +480,6 @@ export function MarkdownNotesPanel({
           )}
         </div>
       )}
-    </section>
+    </>
   );
 }

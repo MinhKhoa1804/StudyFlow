@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -17,29 +18,29 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
-  FilePlus,
-  FileText,
   Hand,
+  Highlighter,
   Image as ImageIcon,
   Loader2,
-  Maximize2,
+  Maximize,
+  Minimize,
+  MoveHorizontal,
   ScanText,
-  Trash2,
   UploadCloud,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { DocJumpRequest, DocumentContent, DocumentItem } from '../types/studyflow';
+import { isImageDoc, isPagedDoc } from '../utils/docTypes';
+import { useAnnotations } from '../utils/useAnnotations';
+import { AnnotationContext, AnnotationLayer, MarkTool } from './AnnotationLayer';
+import { AnnotationToolbar, MARK_COLORS, MARK_TOOL_KEYS } from './AnnotationToolbar';
+import { DocumentTabs } from './DocumentTabs';
 import { PdfPageCanvas } from './PdfPageCanvas';
 
 // Worker lấy đúng phiên bản đi kèm thư viện → không bao giờ lệch phiên bản
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-/**
- * File phụ trợ PDF.js (chép vào public/pdfjs bởi scripts/copy-pdfjs-assets.mjs):
- * bộ giải mã ảnh scan JBIG2/CCITT/JPEG2000 và font/bảng mã chuẩn.
- * Thiếu chúng → PDF scan hiện trang trắng, lộ lớp chữ OCR bên dưới (trông như lỗi font).
- */
 /**
  * Vị trí đang đọc của từng tài liệu (trang + vị trí trong trang + zoom), lưu bằng
  * localStorage (nằm trong thư mục dữ liệu) → chuyển tài liệu hay tắt app rồi mở lại vẫn đúng chỗ.
@@ -72,6 +73,11 @@ function saveReadingPosition(docId: string, pos: ReadingPosition): void {
   }
 }
 
+/**
+ * File phụ trợ PDF.js (chép vào public/pdfjs bởi scripts/copy-pdfjs-assets.mjs):
+ * bộ giải mã ảnh scan JBIG2/CCITT/JPEG2000 và font/bảng mã chuẩn.
+ * Thiếu chúng → PDF scan hiện trang trắng, lộ lớp chữ OCR bên dưới (trông như lỗi font).
+ */
 const pdfAssetUrl = (dir: string): string => new URL(`pdfjs/${dir}/`, document.baseURI).href;
 const PDF_ASSET_OPTIONS = {
   wasmUrl: pdfAssetUrl('wasm'),
@@ -85,18 +91,33 @@ interface DocumentsPanelProps {
   documents: DocumentItem[];
   activeDocId: string | null;
   isImporting: boolean;
+  /** Đang chuyển môn, danh sách tài liệu chưa tải xong. */
+  isLoadingList: boolean;
   jumpRequest: DocJumpRequest | null;
   onSelectDoc: (docId: string) => void;
   onImportDocs: () => Promise<void>;
   onImportPaths: (paths: string[]) => Promise<void>;
   onDeleteDoc: (doc: DocumentItem) => Promise<void>;
+  onReorderDocs: (orderedIds: string[]) => void;
   onReadDocContent: (docId: string) => Promise<DocumentContent | null>;
+  onFullscreenChange: (isFullscreen: boolean) => void;
+  onError: (text: string) => void;
 }
 
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+/** Màu mặc định hợp với từng công cụ; người dùng đổi thì nhớ riêng cho công cụ đó. */
+const DEFAULT_MARK_COLORS: Record<MarkTool, string> = {
+  highlight: MARK_COLORS[0].value,
+  underline: MARK_COLORS[4].value,
+  pen: MARK_COLORS[4].value,
+  note: MARK_COLORS[0].value,
+  eraser: MARK_COLORS[0].value,
+};
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 4;
 const VIEWPORT_PADDING = 40;
+/** Khung rất rộng / toàn màn hình: trang đứng (A4) chỉ rộng tới đây để không phải cuộn quá nhiều. */
+const COMFORT_PAGE_WIDTH = 1100;
+const FULLSCREEN_TOOLBAR_HIDE_MS = 2500;
 
 function clampZoom(value: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(value.toFixed(2))));
@@ -106,17 +127,21 @@ export function DocumentsPanel({
   documents,
   activeDocId,
   isImporting,
+  isLoadingList,
   jumpRequest,
   onSelectDoc,
   onImportDocs,
   onImportPaths,
   onDeleteDoc,
+  onReorderDocs,
   onReadDocContent,
+  onFullscreenChange,
+  onError,
 }: DocumentsPanelProps) {
   const activeDoc =
     documents.find((d) => d.id === activeDocId) ?? documents[0] ?? null;
-  const isPdf = activeDoc?.ext === '.pdf';
-  const isImage = activeDoc ? IMAGE_EXTENSIONS.has(activeDoc.ext) : false;
+  const isPaged = activeDoc ? isPagedDoc(activeDoc.ext) : false; // PDF và Word
+  const isImage = activeDoc ? isImageDoc(activeDoc.ext) : false;
   const isMarkdownDoc = activeDoc?.ext === '.md';
 
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -127,15 +152,50 @@ export function DocumentsPanel({
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState('1');
-  /** Zoom tương đối: 1 = vừa khít bề ngang khung xem. */
+  /** Zoom tương đối: 1 = cỡ vừa khung xem (xem fitScale). */
   const [zoom, setZoom] = useState(1);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isToolbarIdle, setIsToolbarIdle] = useState(false);
   const [nearPages, setNearPages] = useState<Set<number>>(() => new Set());
   const [flashPage, setFlashPage] = useState<number | null>(null);
   const [isLoadingDoc, setIsLoadingDoc] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // ---------- Đánh dấu trên tài liệu ----------
+  const [isMarking, setIsMarking] = useState(false);
+  const [markTool, setMarkTool] = useState<MarkTool | null>(null);
+  const [markColors, setMarkColors] = useState(DEFAULT_MARK_COLORS);
+  const [openNoteId, setOpenNoteId] = useState<string | null>(null);
+  const annotations = useAnnotations(activeDoc?.id ?? null, onError);
+  const canMark = isPaged || isImage;
+  const activeTool = canMark ? markTool : null;
+  const annotationContext = useMemo(
+    () => ({
+      tool: activeTool,
+      color: activeTool ? markColors[activeTool] : DEFAULT_MARK_COLORS.highlight,
+      itemsByPage: annotations.itemsByPage,
+      openNoteId,
+      onOpenNote: setOpenNoteId,
+      onAdd: annotations.add,
+      onUpdate: annotations.update,
+      onRemove: annotations.remove,
+    }),
+    [activeTool, markColors, annotations.itemsByPage, annotations.add, annotations.update, annotations.remove, openNoteId]
+  );
+  const selectMarkTool = (tool: MarkTool | null) => {
+    setIsMarking(true);
+    setMarkTool(tool);
+    viewportRef.current?.focus({ preventScroll: true });
+  };
+  const stopMarking = () => {
+    setIsMarking(false);
+    setMarkTool(null);
+    viewportRef.current?.focus({ preventScroll: true });
+  };
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -144,6 +204,9 @@ export function DocumentsPanel({
   const handledJumpRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
+  const isFullscreenRef = useRef(false);
+  /** Mức zoom của khung thường, trả lại khi thoát toàn màn hình. */
+  const zoomBeforeFullscreenRef = useRef(1);
   /** Id tài liệu đang chờ cuộn về vị trí đã lưu (chưa lưu vị trí mới khi còn chờ). */
   const restorePendingRef = useRef<string | null>(null);
   const pendingSaveRef = useRef<{ docId: string; pos: ReadingPosition } | null>(null);
@@ -191,7 +254,9 @@ export function DocumentsPanel({
     restorePendingRef.current = activeDoc?.id ?? null;
     setCurrentPage(1);
     setPageInput('1');
-    setZoom(saved?.zoom ? clampZoom(saved.zoom) : 1);
+    const savedZoom = saved?.zoom ? clampZoom(saved.zoom) : 1;
+    zoomBeforeFullscreenRef.current = savedZoom;
+    setZoom(isFullscreenRef.current ? 1 : savedZoom);
     setLoadError(null);
     setNearPages(new Set());
 
@@ -257,7 +322,10 @@ export function DocumentsPanel({
   // ---------- Đo bề ngang khung xem để "vừa khít" ----------
   const setViewportNode = useCallback((node: HTMLDivElement | null) => {
     viewportRef.current = node;
-    if (node) setViewportWidth(node.clientWidth);
+    if (node) {
+      setViewportWidth(node.clientWidth);
+      setViewportHeight(node.clientHeight);
+    }
   }, []);
 
   useEffect(() => {
@@ -269,6 +337,7 @@ export function DocumentsPanel({
       timer = window.setTimeout(() => {
         captureAnchor();
         setViewportWidth(node.clientWidth);
+        setViewportHeight(node.clientHeight);
       }, 120);
     });
     ro.observe(node);
@@ -278,10 +347,22 @@ export function DocumentsPanel({
     };
   }, [pdfDoc, imageUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fitScale =
+  const widthFitScale =
     pdfBaseSize && viewportWidth > 0
       ? Math.max(0.2, (viewportWidth - VIEWPORT_PADDING) / pdfBaseSize.width)
       : 1;
+  // Bình thường: vừa khít bề ngang. Khung rất rộng (toàn màn hình, xếp trên/dưới):
+  // slide ngang → thấy trọn 1 trang; trang A4 đứng → rộng tối đa 1100px, căn giữa
+  const fitScale =
+    pdfBaseSize && viewportHeight > 0
+      ? Math.min(
+          widthFitScale,
+          Math.max(
+            (viewportHeight - VIEWPORT_PADDING) / pdfBaseSize.height,
+            COMFORT_PAGE_WIDTH / pdfBaseSize.width
+          )
+        )
+      : widthFitScale;
   const renderScale = Number((fitScale * zoom).toFixed(3));
 
   /** Ghi nhớ vị trí đang xem (theo tỷ lệ) để giữ nguyên chỗ đó sau khi zoom. */
@@ -403,9 +484,11 @@ export function DocumentsPanel({
     const vp = viewportRef.current;
     if (!vp) return null;
     const ratioX = vp.scrollWidth > vp.clientWidth ? vp.scrollLeft / vp.scrollWidth : 0;
+    // Zoom lúc xem toàn màn hình không ghi đè zoom của khung thường
+    const savedZoom = isFullscreen ? zoomBeforeFullscreenRef.current : zoom;
     if (!pdfDoc || numPages <= 0) {
       const ratioY = vp.scrollHeight > vp.clientHeight ? vp.scrollTop / vp.scrollHeight : 0;
-      return { zoom, ratioY, ratioX };
+      return { zoom: savedZoom, ratioY, ratioX };
     }
     const top = vp.getBoundingClientRect().top;
     let lo = 1;
@@ -426,7 +509,7 @@ export function DocumentsPanel({
     const pageOffset = el
       ? Math.max(0, Math.min(1, (top - el.getBoundingClientRect().top) / Math.max(1, el.offsetHeight)))
       : 0;
-    return { zoom, page, pageOffset, ratioX };
+    return { zoom: savedZoom, page, pageOffset, ratioX };
   };
 
   const rememberReadingPosition = () => {
@@ -468,7 +551,7 @@ export function DocumentsPanel({
     }
     const vp = viewportRef.current;
     if (!vp) return;
-    if (isPdf) {
+    if (isPaged) {
       if (!pdfDoc || viewportWidth === 0) return;
     } else if (imageUrl) {
       if (!imageNaturalSize) return;
@@ -478,7 +561,7 @@ export function DocumentsPanel({
     // Các trang còn đổi kích thước trong lúc vẽ / đo khung → canh lại vài lần cho tới khi ổn định.
     // Người dùng tự cuộn / bấm phím thì dừng ngay.
     const apply = () => {
-      if (isPdf) {
+      if (isPaged) {
         const page = Math.max(1, Math.min(numPages, saved.page ?? 1));
         const el = pageElsRef.current.get(page);
         if (el) {
@@ -487,8 +570,8 @@ export function DocumentsPanel({
             vp.getBoundingClientRect().top +
             (saved.pageOffset ?? 0) * el.offsetHeight;
         }
-        setCurrentPage(page);
-        setPageInput(String(page));
+        // Mép trên khung có thể còn chạm trang trước → tính số trang như lúc cuộn bình thường
+        updateCurrentPageFromScroll();
       } else {
         vp.scrollTop = (saved.ratioY ?? 0) * vp.scrollHeight;
       }
@@ -507,13 +590,99 @@ export function DocumentsPanel({
       timers.forEach((t) => window.clearTimeout(t));
       USER_EVENTS.forEach((ev) => vp.removeEventListener(ev, finish));
     };
-  }, [activeDoc, isPdf, pdfDoc, numPages, viewportWidth, imageUrl, imageNaturalSize, textContent, jumpRequest]);
+  }, [activeDoc, isPaged, pdfDoc, numPages, viewportWidth, imageUrl, imageNaturalSize, textContent, jumpRequest, isFullscreen]);
+
+  // ---------- Toàn màn hình (giống YouTube) ----------
+  const applyFullscreen = (next: boolean) => {
+    if (isFullscreenRef.current === next) return;
+    // Khung đổi kích thước → ghi lại chỗ đang đọc rồi để phần "mở lại đúng chỗ" canh lại
+    const pos = restorePendingRef.current ? null : captureReadingPosition();
+    if (activeDoc && pos) {
+      flushReadingPosition();
+      saveReadingPosition(activeDoc.id, pos);
+      restorePendingRef.current = activeDoc.id;
+    }
+    isFullscreenRef.current = next;
+    setIsFullscreen(next);
+    onFullscreenChange(next);
+    setIsToolbarIdle(false);
+    if (next) {
+      zoomBeforeFullscreenRef.current = zoom;
+      setZoom(1);
+    } else {
+      setZoom(zoomBeforeFullscreenRef.current);
+    }
+    window.requestAnimationFrame(() => viewportRef.current?.focus({ preventScroll: true }));
+  };
+  const applyFullscreenRef = useRef(applyFullscreen);
+  applyFullscreenRef.current = applyFullscreen;
+
+  const toggleFullscreen = useCallback((next = !isFullscreenRef.current) => {
+    applyFullscreenRef.current(next);
+    // Phóng cả cửa sổ (không phải riêng khung tài liệu) để hộp thoại, thông báo vẫn hiện được
+    if (next) {
+      void document.documentElement.requestFullscreen().catch(() => {
+        // Máy không cho phép → vẫn phóng kín cửa sổ app
+      });
+    } else if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
+  }, []);
+
+  const canFullscreen = Boolean(activeDoc) && !isLoadingDoc && !loadError;
+  useEffect(() => {
+    // Nhấn Esc: trình duyệt tự thoát toàn màn hình → cập nhật lại giao diện theo
+    const handleChange = () => {
+      if (!document.fullscreenElement) applyFullscreenRef.current(false);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'F11' && (canFullscreen || isFullscreenRef.current)) {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key === 'Escape' && isFullscreenRef.current && !document.querySelector('.modal-backdrop')) {
+        toggleFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleChange);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleChange);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [toggleFullscreen, canFullscreen]);
+
+  // Đứng yên chuột vài giây → ẩn thanh công cụ, rê chuột → hiện lại
+  useEffect(() => {
+    if (!isFullscreen) return;
+    let timer = 0;
+    const wake = () => {
+      setIsToolbarIdle(false);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setIsToolbarIdle(true), FULLSCREEN_TOOLBAR_HIDE_MS);
+    };
+    wake();
+    window.addEventListener('mousemove', wake);
+    window.addEventListener('keydown', wake);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('mousemove', wake);
+      window.removeEventListener('keydown', wake);
+    };
+  }, [isFullscreen]);
+
+  // Rời khung (ví dụ xóa hết môn) khi đang toàn màn hình → trả cửa sổ về bình thường
+  useEffect(
+    () => () => {
+      if (isFullscreenRef.current && document.fullscreenElement) void document.exitFullscreen();
+    },
+    []
+  );
 
   // Bấm vào trích dẫn của AI → mở tài liệu ở đúng trang
   useEffect(() => {
     if (!jumpRequest || handledJumpRef.current === jumpRequest.nonce) return;
     if (!activeDoc || jumpRequest.docId !== activeDoc.id) return;
-    if (!isPdf) {
+    if (!isPaged) {
       handledJumpRef.current = jumpRequest.nonce;
       return;
     }
@@ -522,7 +691,7 @@ export function DocumentsPanel({
     handledJumpRef.current = jumpRequest.nonce;
     // Chờ 1 khung hình để các trang có kích thước xong
     window.requestAnimationFrame(() => scrollToPage(jumpRequest.page, true));
-  }, [jumpRequest, activeDoc, isPdf, pdfDoc, viewportWidth, scrollToPage]);
+  }, [jumpRequest, activeDoc, isPaged, pdfDoc, viewportWidth, scrollToPage]);
 
   // ---------- Kéo giữ chuột để di chuyển ----------
   const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -535,6 +704,7 @@ export function DocumentsPanel({
 
     e.preventDefault();
     vp.focus({ preventScroll: true });
+    if (activeTool) return; // đang đánh dấu: chuột dùng để vẽ, cuộn trang bằng con lăn
     const start = { x: e.clientX, y: e.clientY, left: vp.scrollLeft, top: vp.scrollTop };
     setIsPanning(true);
 
@@ -565,8 +735,19 @@ export function DocumentsPanel({
   }, [pdfDoc, imageUrl, textContent, changeZoom]);
 
   const handleViewerKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      annotations.undo();
+      return;
+    }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
-    if (e.key === '+' || e.key === '=') {
+    const shortcutTool = canMark ? MARK_TOOL_KEYS.get(e.key.toLowerCase()) : undefined;
+    if (shortcutTool) {
+      e.preventDefault();
+      selectMarkTool(shortcutTool);
+    } else if (e.key === 'Escape' && isMarking) {
+      stopMarking();
+    } else if (e.key === '+' || e.key === '=') {
       e.preventDefault();
       changeZoom((z) => z * 1.15);
     } else if (e.key === '-') {
@@ -575,10 +756,13 @@ export function DocumentsPanel({
     } else if (e.key === '0') {
       e.preventDefault();
       changeZoom(() => 1);
-    } else if (isPdf && e.key === 'ArrowRight') {
+    } else if (e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (isPaged && e.key === 'ArrowRight') {
       e.preventDefault();
       scrollToPage(currentPage + 1);
-    } else if (isPdf && e.key === 'ArrowLeft') {
+    } else if (isPaged && e.key === 'ArrowLeft') {
       e.preventDefault();
       scrollToPage(currentPage - 1);
     }
@@ -614,77 +798,51 @@ export function DocumentsPanel({
     if (paths.length > 0) void onImportPaths(paths);
   };
 
-  const imageFitScale =
-    imageNaturalSize && viewportWidth > 0
-      ? Math.min(1, (viewportWidth - VIEWPORT_PADDING) / imageNaturalSize.width)
-      : 1;
+  const imageFitScale = (() => {
+    if (!imageNaturalSize || viewportWidth <= 0) return 1;
+    const byWidth = (viewportWidth - VIEWPORT_PADDING) / imageNaturalSize.width;
+    if (!isFullscreen) return Math.min(1, byWidth);
+    // Toàn màn hình: phóng ảnh nhỏ cho vừa chiều cao, ảnh dài giữ cỡ thật để còn đọc được
+    const byHeight = (viewportHeight - VIEWPORT_PADDING) / imageNaturalSize.height;
+    return Math.min(byWidth, Math.max(1, byHeight));
+  })();
+
+  const imageSize = imageNaturalSize && {
+    width: Math.round(imageNaturalSize.width * imageFitScale * zoom),
+    height: Math.round(imageNaturalSize.height * imageFitScale * zoom),
+  };
 
   const showToolbar = Boolean(activeDoc) && !isLoadingDoc && !loadError;
 
   return (
     <section
-      className={`panel docs-panel ${isDragOver ? 'is-drag-over' : ''}`}
+      className={`panel docs-panel ${isDragOver ? 'is-drag-over' : ''} ${
+        isFullscreen ? 'is-fullscreen' : ''
+      } ${isFullscreen && isToolbarIdle && !isMarking ? 'is-toolbar-idle' : ''
+      } ${isMarking ? 'is-marking' : ''}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <div className="panel-header">
-        <div className="panel-title">
-          <FileText size={16} />
-          <span>Tài liệu ({documents.length})</span>
-        </div>
-
-        <button
-          type="button"
-          className="icon-action-btn"
-          onClick={() => void onImportDocs()}
-          disabled={isImporting}
-          title="Thêm file PDF, ảnh hoặc văn bản (hoặc kéo-thả file vào khung này)"
-        >
-          {isImporting ? <Loader2 size={15} className="spin" /> : <FilePlus size={15} />}
-          <span>{isImporting ? 'Đang xử lý...' : 'Thêm tài liệu'}</span>
-        </button>
-      </div>
-
       {documents.length > 0 && (
-        <div className="notes-tabbar">
-          <div className="notes-tabs-scroll">
-            {documents.map((doc) => {
-              const isImg = IMAGE_EXTENSIONS.has(doc.ext);
-              return (
-                <div
-                  key={doc.id}
-                  data-doc-chip={doc.id}
-                  className={`doc-chip ${activeDoc?.id === doc.id ? 'is-active' : ''}`}
-                >
-                  <button
-                    type="button"
-                    className="doc-chip-btn"
-                    onClick={() => onSelectDoc(doc.id)}
-                    title={`${doc.name}${isImg ? ' (Ảnh)' : ` (${doc.pageCount} ${doc.ext === '.pdf' ? 'trang' : 'đoạn'})`}`}
-                  >
-                    {isImg ? <ImageIcon size={12} /> : <FileText size={12} />}
-                    <span className="doc-chip-name">{doc.name}</span>
-                    {doc.ext === '.pdf' && <span className="doc-chip-pages">{doc.pageCount} tr</span>}
-                  </button>
-                  <button
-                    type="button"
-                    className="doc-chip-del"
-                    title="Xóa tài liệu này"
-                    aria-label={`Xóa ${doc.name}`}
-                    onClick={() => void onDeleteDoc(doc)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        <DocumentTabs
+          documents={documents}
+          activeDocId={activeDoc?.id ?? null}
+          isImporting={isImporting}
+          onImportDocs={onImportDocs}
+          onSelectDoc={onSelectDoc}
+          onDeleteDoc={onDeleteDoc}
+          onReorderDocs={onReorderDocs}
+        />
       )}
 
-      {!activeDoc ? (
+      {!activeDoc && isLoadingList ? (
+        <div className="panel-body empty-state">
+          <Loader2 size={22} className="spin" />
+          <p>Đang mở môn học...</p>
+        </div>
+      ) : !activeDoc ? (
         <div className="panel-body empty-state">
           <div className="empty-icon">
             <UploadCloud size={28} />
@@ -692,7 +850,7 @@ export function DocumentsPanel({
           <h2>Chưa có tài liệu nào trong môn này</h2>
           <p>
             <strong>Kéo-thả file vào đây</strong> hoặc bấm nút bên dưới. StudyFlow đọc
-            được <strong>PDF, Ảnh (PNG/JPG), TXT và Markdown (.md)</strong>.
+            được <strong>PDF, Word, Ảnh (PNG/JPG), TXT và Markdown (.md)</strong>.
           </p>
           <button
             type="button"
@@ -704,208 +862,244 @@ export function DocumentsPanel({
           </button>
         </div>
       ) : (
-        <div className="doc-viewer-wrap">
-          {showToolbar && (
-            <div className="doc-viewer-toolbar">
-              <div
-                className="doc-pan-hint"
-                title="Giữ chuột trái & kéo để di chuyển · Ctrl + lăn chuột để phóng to · Phím + / - / 0 · Mũi tên ← → để lật trang"
-              >
-                {(isPdf || isImage) && (
-                  <>
-                    <Hand size={13} />
-                    <span>Kéo chuột để di chuyển · Ctrl + lăn chuột để phóng to</span>
-                  </>
-                )}
-              </div>
+        <AnnotationContext.Provider value={annotationContext}>
+          <div className="doc-viewer-wrap">
+            {showToolbar && (
+              <div className="doc-toolbar-stack">
+                <div className="doc-viewer-toolbar">
+                  <button
+                    type="button"
+                    className={`annot-tool-btn is-mark-toggle ${isMarking ? 'is-active' : ''}`}
+                    disabled={!canMark}
+                    aria-pressed={isMarking}
+                    title={
+                      canMark
+                        ? 'Tô màu, gạch chân, vẽ, dán giấy nhớ lên tài liệu'
+                        : 'Chỉ đánh dấu được trên PDF, Word và ảnh'
+                    }
+                    onClick={() => (isMarking ? stopMarking() : selectMarkTool('highlight'))}
+                  >
+                    <Highlighter size={15} />
+                    <span>Đánh dấu</span>
+                  </button>
+                  <div
+                    className="doc-pan-hint"
+                    title="Giữ chuột trái & kéo để di chuyển · Ctrl + lăn chuột để phóng to · Phím + / - / 0 · Mũi tên ← → để lật trang · Bấm đúp hoặc phím F để xem toàn màn hình"
+                  >
+                    {isFullscreen ? (
+                      <strong className="doc-fullscreen-name">{activeDoc.name}</strong>
+                    ) : (isPaged && !activeDoc.hasText) || isImage ? (
+                      <span
+                        className="doc-ai-hint"
+                        title="Khi bạn hỏi, cả file được gửi cho AI tự đọc. Mỗi lần hỏi chỉ gửi tối đa khoảng 12 MB ảnh / trang scan, file quá lớn sẽ bị bỏ qua."
+                      >
+                        {isImage ? <ImageIcon size={13} /> : <ScanText size={13} />}
+                        <span>{isImage ? 'AI đọc được ảnh này' : 'Bản scan · AI vẫn đọc được'}</span>
+                      </span>
+                    ) : isPaged && (
+                      <>
+                        <Hand size={13} />
+                        <span>Kéo chuột để di chuyển · Ctrl + lăn chuột để phóng to</span>
+                      </>
+                    )}
+                  </div>
 
-              <div className="doc-zoom-controls">
-                {isPdf && numPages > 0 && (
-                  <div className="doc-page-nav">
+                  <div className="doc-zoom-controls">
+                    {isPaged && numPages > 0 && (
+                      <div className="doc-page-nav">
+                        <button
+                          type="button"
+                          className="toolbar-mini-btn"
+                          onClick={() => scrollToPage(currentPage - 1)}
+                          disabled={currentPage <= 1}
+                          title="Trang trước (←)"
+                        >
+                          <ChevronLeft size={14} />
+                        </button>
+                        <span className="doc-page-label">
+                          <input
+                            className="doc-page-input"
+                            value={pageInput}
+                            inputMode="numeric"
+                            aria-label="Đến trang số"
+                            title="Gõ số trang rồi nhấn Enter"
+                            onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                scrollToPage(Number(pageInput) || 1);
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            onBlur={() => setPageInput(String(currentPage))}
+                          />
+                          / {numPages}
+                        </span>
+                        <button
+                          type="button"
+                          className="toolbar-mini-btn"
+                          onClick={() => scrollToPage(currentPage + 1)}
+                          disabled={currentPage >= numPages}
+                          title="Trang sau (→)"
+                        >
+                          <ChevronRight size={14} />
+                        </button>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       className="toolbar-mini-btn"
-                      onClick={() => scrollToPage(currentPage - 1)}
-                      disabled={currentPage <= 1}
-                      title="Trang trước (←)"
+                      onClick={() => changeZoom((z) => z / 1.15)}
+                      disabled={zoom <= MIN_ZOOM}
+                      title="Thu nhỏ (-)"
                     >
-                      <ChevronLeft size={14} />
+                      <ZoomOut size={14} />
                     </button>
-                    <span className="doc-page-label">
-                      <input
-                        className="doc-page-input"
-                        value={pageInput}
-                        inputMode="numeric"
-                        aria-label="Đến trang số"
-                        title="Gõ số trang rồi nhấn Enter"
-                        onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            scrollToPage(Number(pageInput) || 1);
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        onBlur={() => setPageInput(String(currentPage))}
-                      />
-                      / {numPages}
+                    <span className="doc-zoom-label" title="100% = cỡ vừa khung">
+                      {Math.round(zoom * 100)}%
                     </span>
                     <button
                       type="button"
                       className="toolbar-mini-btn"
-                      onClick={() => scrollToPage(currentPage + 1)}
-                      disabled={currentPage >= numPages}
-                      title="Trang sau (→)"
+                      onClick={() => changeZoom((z) => z * 1.15)}
+                      disabled={zoom >= MAX_ZOOM}
+                      title="Phóng to (+)"
                     >
-                      <ChevronRight size={14} />
+                      <ZoomIn size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="toolbar-mini-btn"
+                      onClick={() => changeZoom(() => 1)}
+                      title="Về cỡ vừa khung (0)"
+                    >
+                      <MoveHorizontal size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="toolbar-mini-btn is-fullscreen-btn"
+                      onClick={() => toggleFullscreen()}
+                      title={isFullscreen ? 'Thoát toàn màn hình (Esc)' : 'Xem toàn màn hình (F)'}
+                      aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Xem toàn màn hình'}
+                    >
+                      {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
                     </button>
                   </div>
-                )}
-
-                <button
-                  type="button"
-                  className="toolbar-mini-btn"
-                  onClick={() => changeZoom((z) => z / 1.15)}
-                  disabled={zoom <= MIN_ZOOM}
-                  title="Thu nhỏ (-)"
-                >
-                  <ZoomOut size={14} />
-                </button>
-                <span className="doc-zoom-label" title="100% = vừa khít bề ngang khung">
-                  {Math.round(zoom * 100)}%
-                </span>
-                <button
-                  type="button"
-                  className="toolbar-mini-btn"
-                  onClick={() => changeZoom((z) => z * 1.15)}
-                  disabled={zoom >= MAX_ZOOM}
-                  title="Phóng to (+)"
-                >
-                  <ZoomIn size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="toolbar-mini-btn"
-                  onClick={() => changeZoom(() => 1)}
-                  title="Vừa khít bề ngang (0)"
-                >
-                  <Maximize2 size={13} />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {isPdf && !activeDoc.hasText && !isLoadingDoc && !loadError && (
-            <div className="scan-warning-banner is-info">
-              <ScanText size={15} />
-              <span>
-                PDF này là bản scan (ảnh chụp). Trợ lý AI vẫn đọc được: khi bạn hỏi, cả file
-                sẽ được gửi cho Gemini. Mỗi lần hỏi chỉ gửi tối đa khoảng 12 MB ảnh / PDF
-                scan, file quá lớn sẽ bị bỏ qua.
-              </span>
-            </div>
-          )}
-          {isImage && !isLoadingDoc && (
-            <div className="scan-warning-banner is-info">
-              <ImageIcon size={15} />
-              <span>
-                Trợ lý AI đọc được chữ, công thức và hình trong ảnh này. Mỗi lần hỏi chỉ gửi
-                tối đa khoảng 12 MB ảnh / PDF scan, file quá lớn sẽ bị bỏ qua.
-              </span>
-            </div>
-          )}
-
-          {isLoadingDoc ? (
-            <div className="panel-body empty-state">
-              <Loader2 size={22} className="spin" />
-              <p>Đang mở tài liệu...</p>
-            </div>
-          ) : loadError ? (
-            <div className="panel-body empty-state">
-              <AlertTriangle size={24} />
-              <p>{loadError}</p>
-            </div>
-          ) : pdfDoc && pdfBaseSize ? (
-            <div
-              ref={setViewportNode}
-              className={`doc-pan-viewport ${isPanning ? 'is-grabbing' : ''}`}
-              tabIndex={0}
-              onMouseDown={handleMouseDown}
-              onScroll={handleViewportScroll}
-              onKeyDown={handleViewerKeyDown}
-            >
-              <div className="pdf-pages-stack">
-                {viewportWidth > 0 &&
-                  Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
-                    <PdfPageCanvas
-                      key={pageNum}
-                      pdfDoc={pdfDoc}
-                      pageNumber={pageNum}
-                      scale={renderScale}
-                      defaultSize={pdfBaseSize}
-                      isNear={nearPages.has(pageNum)}
-                      isFlashing={flashPage === pageNum}
-                      registerEl={registerPageEl}
-                    />
-                  ))}
-              </div>
-            </div>
-          ) : imageUrl ? (
-            <div
-              ref={setViewportNode}
-              className={`doc-pan-viewport ${isPanning ? 'is-grabbing' : ''}`}
-              tabIndex={0}
-              onMouseDown={handleMouseDown}
-              onScroll={handleViewportScroll}
-              onKeyDown={handleViewerKeyDown}
-            >
-              <div className="image-stage">
-                <img
-                  src={imageUrl}
-                  alt={activeDoc.name}
-                  draggable={false}
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    setImageNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
-                  }}
-                  style={{
-                    width: imageNaturalSize
-                      ? `${Math.round(imageNaturalSize.width * imageFitScale * zoom)}px`
-                      : '100%',
-                    height: 'auto',
-                  }}
-                  className="pannable-image"
-                />
-              </div>
-            </div>
-          ) : textContent !== null ? (
-            <div
-              ref={setViewportNode}
-              className="text-doc-viewer"
-              tabIndex={0}
-              onScroll={handleViewportScroll}
-              onKeyDown={handleViewerKeyDown}
-              style={{ fontSize: `${(13.5 * zoom).toFixed(1)}px` }}
-            >
-              {textContent.trim() === '' ? (
-                <p className="preview-empty">File này không có nội dung chữ.</p>
-              ) : isMarkdownDoc ? (
-                <div className="markdown-preview-body is-embedded">
-                  <Markdown remarkPlugins={[remarkGfm]}>{textContent}</Markdown>
                 </div>
-              ) : (
-                <pre className="plain-text-doc">{textContent}</pre>
-              )}
-            </div>
-          ) : null}
-        </div>
+                {isMarking && canMark && (
+                  <AnnotationToolbar
+                    tool={markTool}
+                    color={markTool ? markColors[markTool] : ''}
+                    canUndo={annotations.canUndo}
+                    onSelectTool={selectMarkTool}
+                    onSelectColor={(color) => {
+                      if (markTool) setMarkColors((prev) => ({ ...prev, [markTool]: color }));
+                      viewportRef.current?.focus({ preventScroll: true });
+                    }}
+                    onUndo={annotations.undo}
+                    onClose={stopMarking}
+                  />
+                )}
+              </div>
+            )}
+
+            {isLoadingDoc ? (
+              <div className="panel-body empty-state">
+                <Loader2 size={22} className="spin" />
+                <p>Đang mở tài liệu...</p>
+              </div>
+            ) : loadError ? (
+              <div className="panel-body empty-state">
+                <AlertTriangle size={24} />
+                <p>{loadError}</p>
+              </div>
+            ) : pdfDoc && pdfBaseSize ? (
+              <div
+                ref={setViewportNode}
+                className={`doc-pan-viewport ${isPanning ? 'is-grabbing' : ''}`}
+                tabIndex={0}
+                onMouseDown={handleMouseDown}
+                onDoubleClick={() => toggleFullscreen()}
+                onScroll={handleViewportScroll}
+                onKeyDown={handleViewerKeyDown}
+              >
+                <div className="pdf-pages-stack">
+                  {viewportWidth > 0 &&
+                    Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
+                      <PdfPageCanvas
+                        key={pageNum}
+                        pdfDoc={pdfDoc}
+                        pageNumber={pageNum}
+                        scale={renderScale}
+                        defaultSize={pdfBaseSize}
+                        isNear={nearPages.has(pageNum)}
+                        isFlashing={flashPage === pageNum}
+                        registerEl={registerPageEl}
+                      />
+                    ))}
+                </div>
+              </div>
+            ) : imageUrl ? (
+              <div
+                ref={setViewportNode}
+                className={`doc-pan-viewport ${isPanning ? 'is-grabbing' : ''}`}
+                tabIndex={0}
+                onMouseDown={handleMouseDown}
+                onDoubleClick={() => toggleFullscreen()}
+                onScroll={handleViewportScroll}
+                onKeyDown={handleViewerKeyDown}
+              >
+                <div className="image-stage">
+                  <div
+                    className="image-page"
+                    style={imageSize ? { width: imageSize.width, height: imageSize.height } : undefined}
+                  >
+                    <img
+                      src={imageUrl}
+                      alt={activeDoc.name}
+                      draggable={false}
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        setImageNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+                      }}
+                      className="pannable-image"
+                    />
+                    {imageSize && (
+                      <AnnotationLayer page={1} width={imageSize.width} height={imageSize.height} />
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : textContent !== null ? (
+              <div
+                ref={setViewportNode}
+                className="text-doc-viewer"
+                tabIndex={0}
+                onScroll={handleViewportScroll}
+                onKeyDown={handleViewerKeyDown}
+                style={{ fontSize: `${(13.5 * zoom).toFixed(1)}px` }}
+              >
+                {textContent.trim() === '' ? (
+                  <p className="preview-empty">File này không có nội dung chữ.</p>
+                ) : isMarkdownDoc ? (
+                  <div className="markdown-preview-body is-embedded">
+                    <Markdown remarkPlugins={[remarkGfm]}>{textContent}</Markdown>
+                  </div>
+                ) : (
+                  <pre className="plain-text-doc">{textContent}</pre>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </AnnotationContext.Provider>
       )}
 
       {isDragOver && (
         <div className="drop-overlay">
           <UploadCloud size={34} />
           <strong>Thả file vào đây để thêm vào môn học</strong>
-          <span>PDF · PNG · JPG · WEBP · TXT · MD</span>
+          <span>PDF · Word · PNG · JPG · WEBP · TXT · MD</span>
         </div>
       )}
     </section>

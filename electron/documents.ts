@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
+import { convertWordToPdf, WORD_EXTENSIONS } from './word';
 
 export interface ExtractedChunk {
   pageNumber: number;
@@ -28,6 +29,8 @@ const IMAGE_MIME_MAP: Record<string, string> = {
 
 const SUPPORTED_EXTENSIONS = new Set([
   '.pdf',
+  '.docx',
+  '.doc',
   '.txt',
   '.md',
   '.png',
@@ -52,6 +55,17 @@ export function getNodeModulePath(...parts: string[]): string {
 
 function getDocumentsRoot(): string {
   return path.join(app.getPath('userData'), 'documents');
+}
+
+/**
+ * File dùng để hiển thị và cho AI đọc: PDF là chính nó, Word là bản PDF đổi sẵn nằm cạnh file gốc.
+ * Trả về null nếu tài liệu không có dạng trang (ảnh, văn bản).
+ */
+export function getPagedPdfPath(doc: { ext: string; filePath: string }): string | null {
+  const ext = doc.ext.toLowerCase();
+  if (ext === '.pdf') return doc.filePath;
+  if (WORD_EXTENSIONS.has(ext)) return `${doc.filePath}.pdf`;
+  return null;
 }
 
 function sanitizeFileName(fileName: string): string {
@@ -188,7 +202,7 @@ export async function copyAndExtractDocument(
   const ext = path.extname(originalName).toLowerCase();
   if (!SUPPORTED_EXTENSIONS.has(ext)) {
     throw new Error(
-      'Loại file này chưa được hỗ trợ. StudyFlow đọc được PDF, Ảnh (PNG/JPG/WEBP), TXT và Markdown (.md).'
+      'Loại file này chưa được hỗ trợ. StudyFlow đọc được PDF, Word (.docx, .doc), Ảnh (PNG/JPG/WEBP), TXT và Markdown (.md).'
     );
   }
   let stat: fs.Stats;
@@ -224,8 +238,9 @@ export async function copyAndExtractDocument(
       };
     }
 
-    const extracted =
-      ext === '.pdf' ? await extractPdfPages(destPath) : extractTextSections(destPath);
+    const pdfPath = getPagedPdfPath({ ext, filePath: destPath });
+    if (pdfPath && pdfPath !== destPath) await convertWordToPdf(destPath, pdfPath);
+    const extracted = pdfPath ? await extractPdfPages(pdfPath) : extractTextSections(destPath);
 
     return {
       id,
@@ -237,19 +252,19 @@ export async function copyAndExtractDocument(
       chunks: extracted.chunks,
     };
   } catch (err) {
-    if (fs.existsSync(destPath)) {
-      fs.unlinkSync(destPath);
-    }
+    removeStoredFile({ ext, filePath: destPath });
     throw err;
   }
 }
 
-export function removeStoredFile(filePath: string): void {
-  try {
-    fs.rmSync(filePath, { force: true });
-  } catch (err) {
-    // File đang bị chương trình khác mở → bỏ qua, không làm hỏng thao tác xóa
-    console.warn('[StudyFlow] Không xóa được file tài liệu:', err);
+export function removeStoredFile(doc: { ext: string; filePath: string }): void {
+  for (const filePath of new Set([doc.filePath, getPagedPdfPath(doc) ?? doc.filePath])) {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch (err) {
+      // File đang bị chương trình khác mở → bỏ qua, không làm hỏng thao tác xóa
+      console.warn('[StudyFlow] Không xóa được file tài liệu:', err);
+    }
   }
 }
 
@@ -262,9 +277,9 @@ export function removeSubjectDocumentsDir(subjectId: string): void {
   }
 }
 
-export function readStoredDocumentContent(
+export async function readStoredDocumentContent(
   doc: { id: string; name: string; ext: string; filePath: string; pageCount: number }
-): {
+): Promise<{
   id: string;
   name: string;
   ext: string;
@@ -273,13 +288,16 @@ export function readStoredDocumentContent(
   imageBytes?: Uint8Array;
   mimeType?: string;
   textContent?: string;
-} | null {
-  if (!fs.existsSync(doc.filePath)) {
+} | null> {
+  const pdfPath = getPagedPdfPath(doc);
+  if (!fs.existsSync(doc.filePath) && !(pdfPath && fs.existsSync(pdfPath))) {
     return null;
   }
 
-  if (doc.ext === '.pdf') {
-    const buffer = fs.readFileSync(doc.filePath);
+  if (pdfPath) {
+    // Bản PDF đổi từ Word bị mất → đổi lại từ file gốc
+    if (!fs.existsSync(pdfPath)) await convertWordToPdf(doc.filePath, pdfPath);
+    const buffer = fs.readFileSync(pdfPath);
     return {
       id: doc.id,
       name: doc.name,

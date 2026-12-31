@@ -10,36 +10,41 @@ import {
 import fs from 'fs';
 import path from 'path';
 import {
-  askGeminiWithDocuments,
+  askAiWithDocuments,
+  checkAiKey,
   PreviousTurn,
   searchRelevantChunks,
-  testGeminiKey,
   VisualDocument,
 } from './ai';
 import {
+  AnnotationRecord,
   clearChatMessages,
   createNote,
   createSubject,
   CreateSubjectPayload,
+  deleteAnnotation,
   deleteDocument,
   deleteNote,
   deleteSubject,
   DocumentRecord,
   flushDatabase,
+  getAiConfigWithKey,
   getDatabasePath,
   getDocumentForRead,
   getSettings,
-  getSettingsWithKey,
   getSubjectById,
   initDatabase,
   insertChatMessage,
   insertDocument,
+  listAnnotations,
   listChatMessages,
   listChunksBySubject,
   listDocumentsBySubject,
   listNotesBySubject,
   listTextPageNumbers,
   listSubjects,
+  reorderDocuments,
+  saveAnnotation,
   saveSettings,
   SaveSettingsPayload,
   updateNote,
@@ -49,8 +54,10 @@ import {
 } from './database';
 import {
   copyAndExtractDocument,
+  getPagedPdfPath,
   readStoredDocumentContent,
 } from './documents';
+import { isAiProviderId } from './providers/types';
 
 const isDev = process.argv.includes('--dev');
 const DEV_URL = 'http://localhost:5173';
@@ -239,8 +246,13 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     'notes:create',
-    (_event, subjectId: string, title?: string, content?: string) =>
-      createNote(subjectId, title, content)
+    (
+      _event,
+      subjectId: string,
+      title?: string,
+      content?: string,
+      documentId?: string | null
+    ) => createNote(subjectId, title, content, documentId ?? null)
   );
   ipcMain.handle(
     'notes:update',
@@ -260,8 +272,8 @@ function registerIpcHandlers(): void {
       properties: ['openFile', 'multiSelections'],
       filters: [
         {
-          name: 'Tài liệu & Hình ảnh (PDF, PNG, JPG, TXT, MD)',
-          extensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt', 'md'],
+          name: 'Tài liệu & Hình ảnh (PDF, Word, PNG, JPG, TXT, MD)',
+          extensions: ['pdf', 'docx', 'doc', 'png', 'jpg', 'jpeg', 'webp', 'txt', 'md'],
         },
       ],
     };
@@ -293,49 +305,81 @@ function registerIpcHandlers(): void {
     return readStoredDocumentContent(doc);
   });
 
+  // Kéo-thả đổi thứ tự tài liệu trong môn
+  ipcMain.handle(
+    'documents:reorder',
+    (_event, subjectId: string, orderedIds: string[]) => {
+      reorderDocuments(subjectId, Array.isArray(orderedIds) ? orderedIds : []);
+    }
+  );
+
   ipcMain.handle('documents:delete', (_event, docId: string) => {
     deleteDocument(docId);
+  });
+
+  ipcMain.handle('annotations:list-by-document', (_event, docId: string) =>
+    listAnnotations(docId)
+  );
+  ipcMain.handle('annotations:save', (_event, item: AnnotationRecord) => {
+    saveAnnotation(item);
+  });
+  ipcMain.handle('annotations:delete', (_event, id: string) => {
+    deleteAnnotation(id);
   });
 
   ipcMain.handle('settings:get', () => getSettings());
   ipcMain.handle('settings:save', (_event, settings: SaveSettingsPayload) =>
     saveSettings(settings ?? {})
   );
-  ipcMain.handle('settings:test-key', async (_event, apiKey?: string) => {
-    const key = apiKey?.trim() || getSettingsWithKey().geminiApiKey;
-    return testGeminiKey(key);
+  // Kiểm tra khóa (bỏ trống = khóa đã lưu) và trả về danh sách model mới nhất của hãng đó
+  ipcMain.handle('settings:check-key', async (_event, provider: unknown, apiKey?: string) => {
+    if (!isAiProviderId(provider)) throw new Error('Hãng AI này chưa được hỗ trợ.');
+    return checkAiKey(provider, apiKey?.trim() || getAiConfigWithKey(provider).apiKey);
   });
 
   ipcMain.handle('ai:list-chat', (_event, subjectId: string) =>
     listChatMessages(subjectId)
   );
 
-  ipcMain.handle('ai:ask', async (_event, subjectId: string, question: string) => {
+  // documentId = null → phiên chung, tra cứu mọi tài liệu của môn.
+  // Có documentId → phiên riêng: chỉ đọc đúng tài liệu đó (đỡ lẫn và gửi ít dữ liệu hơn).
+  ipcMain.handle('ai:ask', async (
+    _event,
+    subjectId: string,
+    question: string,
+    documentId: string | null = null
+  ) => {
     const subject = getSubjectById(subjectId);
     if (!subject) {
       throw new Error('Không tìm thấy môn học đang chọn.');
     }
 
-    const settings = getSettingsWithKey();
-    const docs = listDocumentsBySubject(subjectId);
-    const allChunks = listChunksBySubject(subjectId);
+    const config = getAiConfigWithKey();
+    const docs = listDocumentsBySubject(subjectId).filter(
+      (doc) => documentId === null || doc.id === documentId
+    );
+    if (documentId !== null && docs.length === 0) {
+      throw new Error('Tài liệu này không còn trong môn học.');
+    }
+    const allChunks = listChunksBySubject(subjectId, documentId);
     const relevantChunks = searchRelevantChunks(question, allChunks, 6);
     const history: PreviousTurn[] = listChatMessages(subjectId)
+      .filter((m) => m.documentId === documentId)
       .slice(-3)
       .map((m) => ({ question: m.question, answer: m.answer }));
 
-    // Ảnh, PDF scan và các trang scan nằm lẫn trong PDF có chữ → gửi file cho Gemini tự đọc
+    // Ảnh, PDF scan và các trang scan nằm lẫn trong PDF có chữ → gửi file cho AI tự đọc
     const visualDocuments: VisualDocument[] = [];
     for (const doc of docs) {
       const ext = doc.ext.toLowerCase();
       const isImage = IMAGE_EXTENSIONS.has(ext);
-      const isPdf = ext === '.pdf';
-      if (!isImage && !isPdf) continue;
       const stored = getDocumentForRead(doc.id);
       if (!stored) continue;
+      const pdfPath = getPagedPdfPath(stored); // PDF, hoặc bản PDF đổi từ Word
+      if (!isImage && !pdfPath) continue;
 
       let scanPages: number[] | undefined;
-      if (isPdf) {
+      if (pdfPath) {
         const textPages = new Set(listTextPageNumbers(doc.id));
         const missing: number[] = [];
         for (let page = 1; page <= stored.pageCount; page += 1) {
@@ -348,17 +392,17 @@ function registerIpcHandlers(): void {
 
       visualDocuments.push({
         name: stored.name,
-        ext,
-        filePath: stored.filePath,
+        ext: pdfPath ? '.pdf' : ext,
+        filePath: pdfPath ?? stored.filePath,
         pageCount: stored.pageCount,
         scanPages,
       });
     }
 
-    const answer = await askGeminiWithDocuments({
-      apiKey: settings.geminiApiKey,
-      model: settings.geminiModel,
+    const answer = await askAiWithDocuments({
+      ...config,
       subjectName: subject.name,
+      focusDocumentName: documentId === null ? undefined : docs[0].name,
       question,
       hasAnyDocuments: docs.length > 0,
       relevantChunks,
@@ -366,12 +410,15 @@ function registerIpcHandlers(): void {
       history,
     });
 
-    return insertChatMessage(subjectId, question.trim(), answer);
+    return insertChatMessage(subjectId, question.trim(), answer, documentId);
   });
 
-  ipcMain.handle('ai:clear-chat', (_event, subjectId: string) => {
-    clearChatMessages(subjectId);
-  });
+  ipcMain.handle(
+    'ai:clear-chat',
+    (_event, subjectId: string, documentId: string | null = null) => {
+      clearChatMessages(subjectId, documentId);
+    }
+  );
 }
 
 if (hasSingleInstanceLock) {

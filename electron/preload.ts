@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { AiProviderId } from './providers/types';
 import type {
+  AnnotationRecord,
   CreateSubjectPayload,
   SaveSettingsPayload,
   UpdateNotePayload,
@@ -31,8 +33,12 @@ contextBridge.exposeInMainWorld('studyflow', {
   notes: {
     listBySubject: (subjectId: string) =>
       ipcRenderer.invoke('notes:list-by-subject', subjectId),
-    create: (subjectId: string, title?: string, content?: string) =>
-      ipcRenderer.invoke('notes:create', subjectId, title, content),
+    create: (
+      subjectId: string,
+      title?: string,
+      content?: string,
+      documentId?: string | null
+    ) => ipcRenderer.invoke('notes:create', subjectId, title, content, documentId ?? null),
     update: (id: string, input: UpdateNotePayload) =>
       ipcRenderer.invoke('notes:update', id, input),
     delete: (id: string) => ipcRenderer.invoke('notes:delete', id),
@@ -46,20 +52,30 @@ contextBridge.exposeInMainWorld('studyflow', {
       ipcRenderer.invoke('documents:import-paths', subjectId, filePaths),
     readContent: (docId: string) =>
       ipcRenderer.invoke('documents:read-content', docId),
+    reorder: (subjectId: string, orderedIds: string[]) =>
+      ipcRenderer.invoke('documents:reorder', subjectId, orderedIds),
     delete: (docId: string) => ipcRenderer.invoke('documents:delete', docId),
+  },
+  annotations: {
+    listByDocument: (docId: string) =>
+      ipcRenderer.invoke('annotations:list-by-document', docId),
+    save: (item: AnnotationRecord) => ipcRenderer.invoke('annotations:save', item),
+    delete: (id: string) => ipcRenderer.invoke('annotations:delete', id),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     save: (settings: SaveSettingsPayload) =>
       ipcRenderer.invoke('settings:save', settings),
-    testKey: (apiKey?: string) => ipcRenderer.invoke('settings:test-key', apiKey),
+    checkKey: (provider: AiProviderId, apiKey?: string) =>
+      ipcRenderer.invoke('settings:check-key', provider, apiKey),
   },
   ai: {
     listChat: (subjectId: string) =>
       ipcRenderer.invoke('ai:list-chat', subjectId),
-    ask: (subjectId: string, question: string) =>
-      ipcRenderer.invoke('ai:ask', subjectId, question),
-    clearChat: (subjectId: string) =>
-      ipcRenderer.invoke('ai:clear-chat', subjectId),
+    /** documentId = null → hỏi trên mọi tài liệu của môn. */
+    ask: (subjectId: string, question: string, documentId: string | null) =>
+      ipcRenderer.invoke('ai:ask', subjectId, question, documentId),
+    clearChat: (subjectId: string, documentId: string | null) =>
+      ipcRenderer.invoke('ai:clear-chat', subjectId, documentId),
   },
 });

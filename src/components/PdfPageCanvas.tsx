@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
+import { AnnotationLayer } from './AnnotationLayer';
 
 interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
@@ -107,6 +108,15 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%' }} />
       {!isRendered && <span className="pdf-page-placeholder">Trang {pageNumber}</span>}
+      {isNear && (
+        <AnnotationLayer
+          page={pageNumber}
+          width={cssWidth}
+          height={cssHeight}
+          scale={scale}
+          pdfDoc={pdfDoc}
+        />
+      )}
     </div>
   );
 });

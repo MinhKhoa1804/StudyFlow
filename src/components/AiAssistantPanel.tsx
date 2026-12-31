@@ -17,8 +17,12 @@ import { AiCitation, ChatMessage } from '../types/studyflow';
 import { formatAnswerAsMarkdown } from '../utils/formatAnswer';
 
 interface AiAssistantPanelProps {
+  sessionKey: string;
+  /** Tên tài liệu khi đang ở phiên riêng; null = phiên chung của cả môn. */
+  focusDocName: string | null;
   subjectName: string;
   documentCount: number;
+  aiProviderName: string;
   hasApiKey: boolean;
   messages: ChatMessage[];
   isAsking: boolean;
@@ -42,13 +46,22 @@ const SUGGESTIONS_NO_DOCS = [
   'Gợi ý cách ôn tập môn này hiệu quả',
 ];
 
+/**
+ * Câu đang gõ dở và lỗi của từng phiên. Đổi tài liệu / đổi tab thì khung này được tạo lại,
+ * nên giữ ở ngoài để quay lại vẫn còn.
+ */
+const sessionDrafts = new Map<string, { question: string; errorText: string | null }>();
+
 function stripIpcPrefix(message: string): string {
   return message.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
 }
 
 export function AiAssistantPanel({
+  sessionKey,
+  focusDocName,
   subjectName,
   documentCount,
+  aiProviderName,
   hasApiKey,
   messages,
   isAsking,
@@ -59,8 +72,35 @@ export function AiAssistantPanel({
   onSaveToNote,
   onNotify,
 }: AiAssistantPanelProps) {
-  const [question, setQuestion] = useState('');
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [question, setQuestionState] = useState(
+    () => sessionDrafts.get(sessionKey)?.question ?? ''
+  );
+  const [errorText, setErrorTextState] = useState<string | null>(
+    () => sessionDrafts.get(sessionKey)?.errorText ?? null
+  );
+  const saveDraft = (patch: Partial<{ question: string; errorText: string | null }>) => {
+    const current = sessionDrafts.get(sessionKey) ?? { question: '', errorText: null };
+    sessionDrafts.set(sessionKey, { ...current, ...patch });
+  };
+  const setQuestion = (value: string) => {
+    saveDraft({ question: value });
+    setQuestionState(value);
+  };
+  const setErrorText = (value: string | null) => {
+    saveDraft({ errorText: value });
+    setErrorTextState(value);
+  };
+  // Rời phiên rồi quay lại trong lúc chờ AI: lấy lại câu hỏi / lỗi mà lượt hỏi cũ để lại
+  useEffect(() => {
+    if (isAsking) return;
+    const timer = window.setTimeout(() => {
+      const draft = sessionDrafts.get(sessionKey);
+      setQuestionState(draft?.question ?? '');
+      setErrorTextState(draft?.errorText ?? null);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [isAsking, sessionKey]);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -82,7 +122,7 @@ export function AiAssistantPanel({
     const clean = raw.trim();
     if (!clean || isAsking) return;
     if (!hasApiKey) {
-      setErrorText('Bạn cần nhập Gemini API Key trước khi hỏi AI.');
+      setErrorText(`Bạn cần nhập API Key của ${aiProviderName} trước khi hỏi AI.`);
       onOpenSettings();
       return;
     }
@@ -93,7 +133,7 @@ export function AiAssistantPanel({
       await onAsk(clean);
     } catch (err) {
       setQuestion(clean);
-      const rawMsg = err instanceof Error ? err.message : 'Có lỗi khi hỏi Gemini AI.';
+      const rawMsg = err instanceof Error ? err.message : 'Có lỗi khi hỏi AI.';
       setErrorText(stripIpcPrefix(rawMsg));
     } finally {
       window.requestAnimationFrame(() => inputRef.current?.focus());
@@ -129,8 +169,8 @@ export function AiAssistantPanel({
       {!hasApiKey && (
         <div className="api-key-banner">
           <div>
-            <strong>Chưa có Gemini API Key.</strong> Bạn cần khóa API (miễn phí) để
-            Trợ lý AI đọc tài liệu và trả lời.
+            <strong>Chưa có API Key của {aiProviderName}.</strong> Bạn cần khóa API để Trợ
+            lý AI đọc tài liệu và trả lời (Gemini và OpenRouter có loại miễn phí).
           </div>
           <button type="button" className="primary-btn" onClick={onOpenSettings}>
             <KeyRound size={14} />
@@ -145,11 +185,13 @@ export function AiAssistantPanel({
             <div className="empty-icon">
               <Sparkles size={24} />
             </div>
-            <h3>Trợ lý AI môn {subjectName}</h3>
+            <h3>{focusDocName ? 'Hỏi riêng tài liệu này' : `Trợ lý AI môn ${subjectName}`}</h3>
             <p>
-              {documentCount > 0
+              {focusDocName
+                ? `AI chỉ đọc "${focusDocName}", câu hỏi và câu trả lời được lưu riêng cho tài liệu này. Muốn hỏi trên mọi tài liệu, bấm "Cả môn" ở phía trên.`
+                : documentCount > 0
                 ? `Đã sẵn sàng tra cứu trên ${documentCount} tài liệu của môn này. Câu trả lời luôn tách rõ 2 khung: "Theo tài liệu" (kèm số trang, bấm vào để mở đúng trang) và "AI giải thích thêm".`
-                : 'Hãy tải file PDF, ảnh bài giảng hoặc Text vào khung bên trái để AI tìm đúng đoạn liên quan và trích dẫn số trang. Bạn vẫn có thể hỏi chung về môn học.'}
+                : 'Hãy thêm file PDF, Word, ảnh bài giảng hoặc Text vào khung tài liệu để AI tìm đúng đoạn liên quan và trích dẫn số trang. Bạn vẫn có thể hỏi chung về môn học.'}
             </p>
             <div className="suggestion-chips">
               {suggestions.map((s) => (
@@ -235,6 +277,11 @@ export function AiAssistantPanel({
                     <Copy size={12} />
                     <span>Sao chép</span>
                   </button>
+                  {msg.answer.modelLabel && (
+                    <span className="answer-model" title="Model AI đã trả lời câu này">
+                      {msg.answer.modelLabel}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -244,7 +291,7 @@ export function AiAssistantPanel({
         {isAsking && (
           <div className="ai-thinking-pill">
             <Loader2 size={14} className="spin" />
-            <span>Đang tìm trong tài liệu và hỏi Gemini AI...</span>
+            <span>Đang tìm trong tài liệu và hỏi {aiProviderName}...</span>
           </div>
         )}
         <div ref={bottomRef} />
@@ -269,7 +316,11 @@ export function AiAssistantPanel({
           <button
             type="button"
             className="row-icon-btn"
-            title="Xóa lịch sử hỏi đáp của môn này"
+            title={
+              focusDocName
+                ? 'Xóa lịch sử hỏi đáp của tài liệu này'
+                : 'Xóa lịch sử hỏi đáp chung của cả môn'
+            }
             aria-label="Xóa lịch sử hỏi đáp"
             onClick={() => void onClearChat()}
           >
@@ -281,7 +332,9 @@ export function AiAssistantPanel({
           ref={inputRef}
           rows={1}
           className="ai-text-input"
-          placeholder="Hỏi về tài liệu... (Enter để gửi)"
+          placeholder={
+            focusDocName ? 'Hỏi về tài liệu này... (Enter để gửi)' : 'Hỏi về cả môn... (Enter để gửi)'
+          }
           title="Enter để gửi · Shift + Enter để xuống dòng"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
