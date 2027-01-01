@@ -10,6 +10,8 @@
 ## Công nghệ sử dụng (ưu tiên nhẹ & ổn định trên Windows)
 - **File Word (`electron/word.ts`):** lúc nhập, Word được đổi 1 lần sang PDF lưu cạnh file gốc (`<file>.pdf`), sau đó mọi thứ (xem, trích chữ, đánh dấu, gửi AI) dùng bản PDF đó qua `getPagedPdfPath()`. Máy có Microsoft Word → nhờ Word xuất PDF (PowerShell + COM, y hệt bản gốc); không có → `docx-preview` + `jszip` vẽ trong cửa sổ ẩn rồi `printToPDF` (gần giống). File `.doc` đời cũ bắt buộc phải có Word. Tiến trình Word ẩn do app mở thì app tự tắt, không đụng tới Word người dùng đang mở. Khi đóng gói chỉ giữ `jszip.min.js` và `docx-preview.min.js` (đọc bằng `fs`, không `require`).
 - **Đánh dấu tài liệu:** lưu ở bảng `annotations`, tọa độ 0–1 theo trang nên phóng to/thu nhỏ vẫn khớp; vẽ bằng SVG đè lên trang (`mix-blend-mode: multiply`). File gốc KHÔNG bị sửa. `TextLayer` của PDF.js chỉ được dựng khi đang chọn tô màu/gạch chân; trang scan và ảnh thì tô bằng nét ngang.
+  - Gom chữ thành dòng ở `src/utils/textLines.ts` (hàm thuần, không đụng DOM nên thử được bằng Node). PDF Toán đặt √, ngoặc lớn, tử số, mẫu số, cận… lệch khỏi dòng chữ, nên các phần của 1 công thức được nối thành 1 “dòng” và dùng chung 1 nét. Sửa các ngưỡng ở đây thì phải so lại với sách lập trình (dấu `{` đứng riêng), bảng và trang scan để không gom nhầm chữ thường.
+  - Bộ công cụ đánh dấu nằm cùng dòng nút “Đánh dấu” (thay chỗ dòng gợi ý, dòng này chỉ hiện khi đủ chỗ). Khung hẹp thì thu gọn dần bằng `@container`; dưới 620px mới xuống hàng riêng.
 - **Nâng cấp dữ liệu cũ:** lần đầu mở bản 0.4, DB được sao thành `studyflow.db.truoc-v0.4` trước khi thêm cột `documents.sort_order`, `notes.document_id`, `chat_messages.document_id`.
 - **Desktop shell:** Electron (`electron/`) — chỉ cho chạy 1 cửa sổ (single instance), link ngoài luôn mở bằng trình duyệt mặc định
 - **Ổ D là nơi lưu mặc định (ổ C của người dùng gần đầy):**
@@ -53,7 +55,7 @@ StudyFlow-MVP/
 │   ├── components/
 │   │   ├── AiAssistantPanel.tsx   # Hỏi đáp AI 2 khung, gợi ý câu hỏi, trích dẫn bấm được, thêm vào ghi chú/sao chép
 │   │   ├── AnnotationLayer.tsx    # Lớp đánh dấu đè lên 1 trang (vẽ, bám chữ, giấy nhớ, tẩy)
-│   │   ├── AnnotationToolbar.tsx  # Hàng công cụ đánh dấu + màu
+│   │   ├── AnnotationToolbar.tsx  # Bộ công cụ đánh dấu + màu (cùng dòng nút “Đánh dấu”)
 │   │   ├── ConfirmDialog.tsx      # Hộp thoại xác nhận riêng (KHÔNG dùng window.confirm — gây mất focus ô nhập trên Windows)
 │   │   ├── DocumentTabs.tsx       # Dãy thẻ tài liệu, kéo để đổi thứ tự, nút thêm tài liệu
 │   │   ├── DocumentsPanel.tsx     # Trình xem tài liệu, zoom, điều hướng trang, toàn màn hình, đánh dấu, kéo-thả file
@@ -72,7 +74,7 @@ StudyFlow-MVP/
 │   ├── types/
 │   │   ├── electron.d.ts  # Kiểu dữ liệu cho cầu nối window.studyflow
 │   │   └── studyflow.ts   # Subject, Note, DocumentItem, ChatMessage, AppSettings, ImportDocumentsResult, DocJumpRequest
-│   ├── utils/             # formatAnswer (câu trả lời AI → Markdown), aiProviders (thông tin 4 hãng), docTypes, storage (localStorage), textSnap (bám chữ), useAnnotations
+│   ├── utils/             # formatAnswer (câu trả lời AI → Markdown), aiProviders (thông tin 4 hãng), docTypes, storage (localStorage), textSnap (bám chữ), textLines (gom chữ thành dòng, nối công thức Toán), useAnnotations
 │   ├── App.tsx            # Quản lý trạng thái, thông báo (toast), xác nhận, chống cập nhật nhầm môn khi đổi môn
 │   ├── main.tsx           # Điểm khởi chạy React
 │   └── vite-env.d.ts
@@ -135,6 +137,7 @@ StudyFlow-MVP/
 - [x] **Bước 9 (v0.3.0):** nhớ vị trí đọc + zoom của từng tài liệu (canh lại vài lần trong ~1 giây đầu vì trang PDF còn đổi kích thước khi vẽ; dừng ngay khi người dùng tự cuộn)
 - [x] **Bước 10 (v0.4.0):** kéo đổi thứ tự tài liệu, ghi chú/hỏi đáp tách theo tài liệu, nhớ tài liệu đang mở từng môn, toàn màn hình, 2 cột bên ẩn/hiện + khung nổi, đánh dấu trên tài liệu, đọc file Word, thêm Claude / ChatGPT / OpenRouter
 - [x] **Bước 11 (v0.4.1):** Gemini trả lời nhanh hơn (mức suy nghĩ thấp, chuyển model sớm khi bận), tự thử lại khi rớt mạng, hiện số giây chờ; ô nhập câu hỏi tự tính lại chiều cao khi khung đổi cỡ; Pomodoro tự chọn thời gian (bỏ mốc 50/10)
+- [x] **Bước 12 (v0.4.2):** gạch chân / tô màu liền một nét qua công thức Toán (√, ngoặc lớn, phân số, số mũ); bộ công cụ đánh dấu lên cùng dòng nút “Đánh dấu”
 
 ## Ý tưởng nâng cấp tiếp theo
 - Ký số (code signing) bộ cài để Windows không cảnh báo SmartScreen.

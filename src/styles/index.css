@@ -1282,15 +1282,6 @@ body.is-dragging-doc * {
   container-type: inline-size;
 }
 
-/* Khung tài liệu hẹp → ẩn dòng hướng dẫn, chỉ giữ biểu tượng bàn tay */
-@container (max-width: 620px) {
-  .doc-pan-hint > span,
-  .doc-ai-hint > span,
-  .annot-tool-btn span {
-    display: none;
-  }
-}
-
 @container (max-width: 400px) {
   .doc-zoom-label {
     display: none;
@@ -1329,21 +1320,38 @@ body.is-dragging-doc * {
 
 .doc-viewer-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 6px 12px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-color);
   font-size: 12px;
 }
 
+/* Gợi ý chỉ hiện khi đủ chỗ: không vừa thì bị đẩy xuống hàng dưới và khuất hẳn, không hiện nửa chừng */
 .doc-pan-hint {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.doc-pan-hint::before {
+  content: '';
+  height: 100%;
+}
+
+.doc-pan-hint > span {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--text-muted);
-  font-size: 11.5px;
 }
 
 .doc-zoom-controls,
@@ -1368,13 +1376,6 @@ body.is-dragging-doc * {
   text-align: center;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.doc-pan-hint {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .doc-zoom-controls {
@@ -1508,18 +1509,10 @@ body.is-dragging-doc * {
 }
 
 .docs-panel.is-fullscreen .doc-viewer-toolbar {
-  padding: 8px 16px;
-  background: transparent;
-}
-
-.docs-panel.is-fullscreen .annot-toolbar {
-  background: transparent;
-}
-
-.docs-panel.is-fullscreen .doc-toolbar-stack {
   position: absolute;
   inset: 0 0 auto 0;
   z-index: 3;
+  padding: 8px 16px;
   background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
   box-shadow: var(--shadow-md);
   transition: transform 0.2s ease, opacity 0.2s ease;
@@ -1531,10 +1524,10 @@ body.is-dragging-doc * {
 }
 
 .docs-panel.is-fullscreen.is-marking .doc-pan-viewport {
-  padding-top: 104px;
+  padding-top: 64px;
 }
 
-.docs-panel.is-toolbar-idle .doc-toolbar-stack:not(:hover, :focus-within) {
+.docs-panel.is-toolbar-idle .doc-viewer-toolbar:not(:hover, :focus-within) {
   transform: translateY(-100%);
   opacity: 0;
 }
@@ -1553,6 +1546,7 @@ body.is-dragging-doc * {
 }
 
 .doc-fullscreen-name {
+  flex: 1 1 0;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 13px;
@@ -2744,20 +2738,18 @@ body.is-moving-float * {
 
 /* ---------- Đánh dấu trên tài liệu ---------- */
 .annot-toolbar {
+  flex: 1;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 5px 12px;
-  background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-color);
 }
 
 .annot-tool-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 26px;
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -2785,14 +2777,13 @@ body.is-moving-float * {
   cursor: not-allowed;
 }
 
-.annot-tool-btn.is-mark-toggle {
-  flex-shrink: 0;
-  height: 26px;
-  border-color: var(--border-color);
+.mark-close-icon {
+  display: none;
 }
 
-.annot-tool-btn.is-undo {
-  margin-left: auto;
+.annot-tool-btn.is-mark-toggle {
+  flex-shrink: 0;
+  border-color: var(--border-color);
 }
 
 .annot-colors {
@@ -2816,14 +2807,65 @@ body.is-moving-float * {
   box-shadow: 0 0 0 2px var(--accent);
 }
 
-.doc-pan-hint {
-  flex: 1;
+/* Bộ công cụ nằm cùng dòng nút "Đánh dấu": khung càng hẹp thì càng thu gọn, hết cách mới xuống hàng */
+@container (width <= 1100px) {
+  .annot-toolbar .annot-tool-btn span {
+    display: none;
+  }
 }
 
-.doc-ai-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+@container (width <= 870px) {
+  .annot-toolbar {
+    gap: 2px;
+  }
+
+  .annot-toolbar .annot-tool-btn {
+    padding: 0 4px;
+  }
+
+  /* Nút "Đánh dấu" ngay bên cạnh cũng tắt được */
+  .annot-tool-btn.is-close {
+    display: none;
+  }
+
+  .annot-colors {
+    gap: 4px;
+    margin: 0 2px;
+    padding: 0 6px;
+  }
+
+  .annot-color-btn {
+    width: 16px;
+    height: 16px;
+  }
+}
+
+@container (width <= 760px) {
+  .is-marking .doc-viewer-toolbar {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+
+  .is-marking .is-mark-toggle span,
+  .is-marking .mark-icon,
+  .is-marking .doc-zoom-label {
+    display: none;
+  }
+
+  .is-marking .mark-close-icon {
+    display: block;
+  }
+}
+
+@container (width < 620px) {
+  .is-mark-toggle span {
+    display: none;
+  }
+
+  .annot-toolbar {
+    order: 1;
+    flex-basis: 100%;
+  }
 }
 
 .annot-layer,

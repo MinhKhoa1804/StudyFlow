@@ -82,7 +82,7 @@ export function AnnotationToolbar({
 
       <button
         type="button"
-        className="annot-tool-btn is-undo"
+        className="annot-tool-btn"
         title="Hoàn tác (Ctrl + Z)"
         aria-label="Hoàn tác"
         disabled={!canUndo}
@@ -92,7 +92,7 @@ export function AnnotationToolbar({
       </button>
       <button
         type="button"
-        className="annot-tool-btn"
+        className="annot-tool-btn is-close"
         title="Đóng thanh đánh dấu (Esc)"
         aria-label="Đóng thanh đánh dấu"
         onClick={onClose}

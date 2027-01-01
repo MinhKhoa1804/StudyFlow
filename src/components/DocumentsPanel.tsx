@@ -27,6 +27,7 @@ import {
   MoveHorizontal,
   ScanText,
   UploadCloud,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -865,129 +866,27 @@ export function DocumentsPanel({
         <AnnotationContext.Provider value={annotationContext}>
           <div className="doc-viewer-wrap">
             {showToolbar && (
-              <div className="doc-toolbar-stack">
-                <div className="doc-viewer-toolbar">
-                  <button
-                    type="button"
-                    className={`annot-tool-btn is-mark-toggle ${isMarking ? 'is-active' : ''}`}
-                    disabled={!canMark}
-                    aria-pressed={isMarking}
-                    title={
-                      canMark
-                        ? 'Tô màu, gạch chân, vẽ, dán giấy nhớ lên tài liệu'
-                        : 'Chỉ đánh dấu được trên PDF, Word và ảnh'
-                    }
-                    onClick={() => (isMarking ? stopMarking() : selectMarkTool('highlight'))}
-                  >
-                    <Highlighter size={15} />
-                    <span>Đánh dấu</span>
-                  </button>
-                  <div
-                    className="doc-pan-hint"
-                    title="Giữ chuột trái & kéo để di chuyển · Ctrl + lăn chuột để phóng to · Phím + / - / 0 · Mũi tên ← → để lật trang · Bấm đúp hoặc phím F để xem toàn màn hình"
-                  >
-                    {isFullscreen ? (
-                      <strong className="doc-fullscreen-name">{activeDoc.name}</strong>
-                    ) : (isPaged && !activeDoc.hasText) || isImage ? (
-                      <span
-                        className="doc-ai-hint"
-                        title="Khi bạn hỏi, cả file được gửi cho AI tự đọc. Mỗi lần hỏi chỉ gửi tối đa khoảng 12 MB ảnh / trang scan, file quá lớn sẽ bị bỏ qua."
-                      >
-                        {isImage ? <ImageIcon size={13} /> : <ScanText size={13} />}
-                        <span>{isImage ? 'AI đọc được ảnh này' : 'Bản scan · AI vẫn đọc được'}</span>
-                      </span>
-                    ) : isPaged && (
-                      <>
-                        <Hand size={13} />
-                        <span>Kéo chuột để di chuyển · Ctrl + lăn chuột để phóng to</span>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="doc-zoom-controls">
-                    {isPaged && numPages > 0 && (
-                      <div className="doc-page-nav">
-                        <button
-                          type="button"
-                          className="toolbar-mini-btn"
-                          onClick={() => scrollToPage(currentPage - 1)}
-                          disabled={currentPage <= 1}
-                          title="Trang trước (←)"
-                        >
-                          <ChevronLeft size={14} />
-                        </button>
-                        <span className="doc-page-label">
-                          <input
-                            className="doc-page-input"
-                            value={pageInput}
-                            inputMode="numeric"
-                            aria-label="Đến trang số"
-                            title="Gõ số trang rồi nhấn Enter"
-                            onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
-                            onFocus={(e) => e.currentTarget.select()}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                scrollToPage(Number(pageInput) || 1);
-                                e.currentTarget.blur();
-                              }
-                            }}
-                            onBlur={() => setPageInput(String(currentPage))}
-                          />
-                          / {numPages}
-                        </span>
-                        <button
-                          type="button"
-                          className="toolbar-mini-btn"
-                          onClick={() => scrollToPage(currentPage + 1)}
-                          disabled={currentPage >= numPages}
-                          title="Trang sau (→)"
-                        >
-                          <ChevronRight size={14} />
-                        </button>
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      className="toolbar-mini-btn"
-                      onClick={() => changeZoom((z) => z / 1.15)}
-                      disabled={zoom <= MIN_ZOOM}
-                      title="Thu nhỏ (-)"
-                    >
-                      <ZoomOut size={14} />
-                    </button>
-                    <span className="doc-zoom-label" title="100% = cỡ vừa khung">
-                      {Math.round(zoom * 100)}%
-                    </span>
-                    <button
-                      type="button"
-                      className="toolbar-mini-btn"
-                      onClick={() => changeZoom((z) => z * 1.15)}
-                      disabled={zoom >= MAX_ZOOM}
-                      title="Phóng to (+)"
-                    >
-                      <ZoomIn size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="toolbar-mini-btn"
-                      onClick={() => changeZoom(() => 1)}
-                      title="Về cỡ vừa khung (0)"
-                    >
-                      <MoveHorizontal size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="toolbar-mini-btn is-fullscreen-btn"
-                      onClick={() => toggleFullscreen()}
-                      title={isFullscreen ? 'Thoát toàn màn hình (Esc)' : 'Xem toàn màn hình (F)'}
-                      aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Xem toàn màn hình'}
-                    >
-                      {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
-                    </button>
-                  </div>
-                </div>
-                {isMarking && canMark && (
+              <div className="doc-viewer-toolbar">
+                <button
+                  type="button"
+                  className={`annot-tool-btn is-mark-toggle ${isMarking ? 'is-active' : ''}`}
+                  disabled={!canMark}
+                  aria-pressed={isMarking}
+                  title={
+                    !canMark
+                      ? 'Chỉ đánh dấu được trên PDF, Word và ảnh'
+                      : isMarking
+                        ? 'Đóng thanh đánh dấu (Esc)'
+                        : 'Tô màu, gạch chân, vẽ, dán giấy nhớ lên tài liệu'
+                  }
+                  aria-label="Đánh dấu"
+                  onClick={() => (isMarking ? stopMarking() : selectMarkTool('highlight'))}
+                >
+                  <Highlighter size={15} className="mark-icon" />
+                  <X size={15} className="mark-close-icon" />
+                  <span>Đánh dấu</span>
+                </button>
+                {isMarking && canMark ? (
                   <AnnotationToolbar
                     tool={markTool}
                     color={markTool ? markColors[markTool] : ''}
@@ -1000,7 +899,111 @@ export function DocumentsPanel({
                     onUndo={annotations.undo}
                     onClose={stopMarking}
                   />
+                ) : (
+                  <div
+                    className="doc-pan-hint"
+                    title="Giữ chuột trái & kéo để di chuyển · Ctrl + lăn chuột để phóng to · Phím + / - / 0 · Mũi tên ← → để lật trang · Bấm đúp hoặc phím F để xem toàn màn hình"
+                  >
+                    {isFullscreen ? (
+                      <strong className="doc-fullscreen-name">{activeDoc.name}</strong>
+                    ) : (isPaged && !activeDoc.hasText) || isImage ? (
+                      <span
+                        title="Khi bạn hỏi, cả file được gửi cho AI tự đọc. Mỗi lần hỏi chỉ gửi tối đa khoảng 12 MB ảnh / trang scan, file quá lớn sẽ bị bỏ qua."
+                      >
+                        {isImage ? <ImageIcon size={13} /> : <ScanText size={13} />}
+                        {isImage ? 'AI đọc được ảnh này' : 'Bản scan · AI vẫn đọc được'}
+                      </span>
+                    ) : isPaged && (
+                      <span>
+                        <Hand size={13} />
+                        Kéo chuột để di chuyển · Ctrl + lăn chuột để phóng to
+                      </span>
+                    )}
+                  </div>
                 )}
+
+                <div className="doc-zoom-controls">
+                  {isPaged && numPages > 0 && (
+                    <div className="doc-page-nav">
+                      <button
+                        type="button"
+                        className="toolbar-mini-btn"
+                        onClick={() => scrollToPage(currentPage - 1)}
+                        disabled={currentPage <= 1}
+                        title="Trang trước (←)"
+                      >
+                        <ChevronLeft size={14} />
+                      </button>
+                      <span className="doc-page-label">
+                        <input
+                          className="doc-page-input"
+                          value={pageInput}
+                          inputMode="numeric"
+                          aria-label="Đến trang số"
+                          title="Gõ số trang rồi nhấn Enter"
+                          onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
+                          onFocus={(e) => e.currentTarget.select()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              scrollToPage(Number(pageInput) || 1);
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          onBlur={() => setPageInput(String(currentPage))}
+                        />
+                        / {numPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="toolbar-mini-btn"
+                        onClick={() => scrollToPage(currentPage + 1)}
+                        disabled={currentPage >= numPages}
+                        title="Trang sau (→)"
+                      >
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="toolbar-mini-btn"
+                    onClick={() => changeZoom((z) => z / 1.15)}
+                    disabled={zoom <= MIN_ZOOM}
+                    title="Thu nhỏ (-)"
+                  >
+                    <ZoomOut size={14} />
+                  </button>
+                  <span className="doc-zoom-label" title="100% = cỡ vừa khung">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    className="toolbar-mini-btn"
+                    onClick={() => changeZoom((z) => z * 1.15)}
+                    disabled={zoom >= MAX_ZOOM}
+                    title="Phóng to (+)"
+                  >
+                    <ZoomIn size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="toolbar-mini-btn"
+                    onClick={() => changeZoom(() => 1)}
+                    title="Về cỡ vừa khung (0)"
+                  >
+                    <MoveHorizontal size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="toolbar-mini-btn is-fullscreen-btn"
+                    onClick={() => toggleFullscreen()}
+                    title={isFullscreen ? 'Thoát toàn màn hình (Esc)' : 'Xem toàn màn hình (F)'}
+                    aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Xem toàn màn hình'}
+                  >
+                    {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
+                  </button>
+                </div>
               </div>
             )}
 
